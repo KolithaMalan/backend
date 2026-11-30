@@ -10,7 +10,9 @@ const {
     getMyRideHistory
 } = require('../controllers/reportController');
 const { protect } = require('../middleware/authMiddleware');
-const { authorize } = require('../middleware/roleMiddleware');
+const { requireRole } = require('../middleware/roleMiddleware');
+
+const staff = requireRole('admin'); // Administrator and Project Manager
 
 // All routes require authentication
 router.use(protect);
@@ -19,15 +21,15 @@ router.use(protect);
 router.get('/my-history', getMyRideHistory);
 
 // Dashboard stats (Admin and PM)
-router.get('/dashboard-stats', authorize('admin', 'project_manager'), getDashboardStats);
+router.get('/dashboard-stats', staff, getDashboardStats);
 
 // Reports (Admin and PM only)
-router.get('/monthly-rides', authorize('admin', 'project_manager'), getMonthlyRideReport);
-router.get('/driver-performance', authorize('admin', 'project_manager'), getDriverPerformanceReport);
-router.get('/vehicle-usage', authorize('admin', 'project_manager'), getVehicleUsageReport);
-router.get('/ride-history', authorize('admin', 'project_manager'), getRideHistory);
+router.get('/monthly-rides', staff, getMonthlyRideReport);
+router.get('/driver-performance', staff, getDriverPerformanceReport);
+router.get('/vehicle-usage', staff, getVehicleUsageReport);
+router.get('/ride-history', staff, getRideHistory);
 
 // Export reports
-router.get('/export/:type', authorize('admin', 'project_manager'), exportReport);
+router.get('/export/:type', staff, exportReport);
 
 module.exports = router;

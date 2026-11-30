@@ -1,4 +1,5 @@
 const User = require('../models/User');
+const { ROLE_LEVELS } = require('../config/config');
 const { validationResult } = require('express-validator');
 const crypto = require('crypto');
 
@@ -77,6 +78,14 @@ const login = async (req, res) => {
             return res.status(401).json({
                 success: false,
                 message: 'Invalid email or password'
+            });
+        }
+
+        // Driver accounts no longer sign in (drivers are now a resource, not users)
+        if (!ROLE_LEVELS[user.role]) {
+            return res.status(403).json({
+                success: false,
+                message: 'This account type can no longer sign in. Please contact the administrator.'
             });
         }
 

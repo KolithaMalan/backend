@@ -34,7 +34,7 @@ const getAccessToken = async () => {
         client_secret: process.env.GMAIL_CLIENT_SECRET,
         refresh_token: process.env.GMAIL_REFRESH_TOKEN,
         grant_type:    'refresh_token',
-    });
+    }, { timeout: 15000 });
     return response.data.access_token;
 };
 
@@ -93,6 +93,7 @@ const sendEmail = async ({ to, subject, html, text }) => {
                     Authorization: `Bearer ${accessToken}`,
                     'Content-Type': 'application/json',
                 },
+                timeout: 15000,
             }
         );
 
@@ -474,8 +475,8 @@ const emailTemplates = {
                     <div style="background: #f5f5f5; padding: 20px; border-radius: 8px; margin: 20px 0;">
                         <h3 style="color: #333; margin-top: 0;">Trip Summary</h3>
                         <p><strong>Ride ID:</strong> #${ride.rideId}</p>
-                        <p><strong>Driver:</strong> ${driver.name}</p>
-                        <p><strong>Vehicle:</strong> ${vehicle.vehicleNumber}</p>
+                        <p><strong>Driver:</strong> ${driver?.name || 'N/A'}</p>
+                        <p><strong>Vehicle:</strong> ${vehicle?.vehicleNumber || 'N/A'}</p>
                         <p><strong>Distance Traveled:</strong> ${ride.actualDistance || ride.calculatedDistance} km</p>
                     </div>
                 </div>

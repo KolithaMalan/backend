@@ -1,6 +1,14 @@
 const User = require('../models/User');
 const Ride = require('../models/Ride');
-const bcrypt = require('bcryptjs');
+const Driver = require('../models/Driver');
+const { roleLevel } = require('../middleware/roleMiddleware');
+
+// Hierarchy rules (Project Manager > Administrator > Requestor):
+//  - nobody can grant a role above their own
+//  - you can manage users below your level; the Project Manager can manage everyone
+const canGrantRole = (actor, role) => roleLevel(role) > 0 && roleLevel(role) <= roleLevel(actor.role);
+const canManageUser = (actor, target) =>
+    actor.role === 'project_manager' || roleLevel(target.role) < roleLevel(actor.role);
 
 // @desc    Get all users
 // @route   GET /api/users
@@ -9,7 +17,7 @@ const getUsers = async (req, res) => {
     try {
         const { role, status, search, page = 1, limit = 10 } = req.query;
 
-        let query = {};
+        let query = { role: { $in: ['user', 'admin', 'project_manager'] } };
 
         // Filter by role
         if (role) {
@@ -110,11 +118,17 @@ const createUser = async (req, res) => {
             });
         }
 
-        // Validate role
-        if (!['user', 'driver', 'admin'].includes(role)) {
+        // Validate role (drivers are added from the Drivers tab, not as users)
+        if (!['user', 'admin'].includes(role)) {
             return res.status(400).json({
                 success: false,
-                message: 'Invalid role. Allowed roles: user, driver, admin'
+                message: 'Invalid role. Allowed roles: user, admin'
+            });
+        }
+        if (!canGrantRole(req.user, role)) {
+            return res.status(403).json({
+                success: false,
+                message: 'You cannot create a user with a role higher than your own'
             });
         }
 
@@ -158,6 +172,20 @@ const updateUser = async (req, res) => {
             });
         }
 
+        if (!canManageUser(req.user, user)) {
+            return res.status(403).json({
+                success: false,
+                message: 'You cannot modify a user at or above your own role'
+            });
+        }
+
+        if (role && (!['user', 'admin'].includes(role) || !canGrantRole(req.user, role))) {
+            return res.status(403).json({
+                success: false,
+                message: 'You cannot assign that role'
+            });
+        }
+
         // Prevent updating hardcoded users' core info
         if (user.isHardcoded) {
             return res.status(400).json({
@@ -192,7 +220,7 @@ const updateUser = async (req, res) => {
 
         if (name) user.name = name;
         if (role) user.role = role;
-        if (status) user.status = status;
+        if (status && ['available', 'busy', 'offline'].includes(status)) user.status = status;
 
         await user.save();
 
@@ -225,6 +253,13 @@ const deleteUser = async (req, res) => {
             });
         }
 
+        if (!canManageUser(req.user, user)) {
+            return res.status(403).json({
+                success: false,
+                message: 'You cannot delete a user at or above your own role'
+            });
+        }
+
         // Prevent deleting hardcoded users
         if (user.isHardcoded) {
             return res.status(400).json({
@@ -235,10 +270,7 @@ const deleteUser = async (req, res) => {
 
         // Check if user has active rides
         const activeRides = await Ride.countDocuments({
-            $or: [
-                { requester: user._id },
-                { assignedDriver: user._id }
-            ],
+            requester: user._id,
             status: { $in: ['pending', 'awaiting_pm', 'awaiting_admin', 'approved', 'assigned', 'in_progress'] }
         });
 
@@ -257,133 +289,6 @@ const deleteUser = async (req, res) => {
         });
     } catch (error) {
         console.error('Delete user error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
-    }
-};
-
-// @desc    Get all drivers
-// @route   GET /api/users/drivers
-// @access  Private (Admin only)
-const getDrivers = async (req, res) => {
-    try {
-        const drivers = await User.find({ role: 'driver' })
-            .select('-password')
-            .populate('assignedVehicle', 'vehicleNumber type')
-            .sort({ name: 1 });
-
-        res.status(200).json({
-            success: true,
-            count: drivers.length,
-            drivers
-        });
-    } catch (error) {
-        console.error('Get drivers error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
-    }
-};
-
-// @desc    Get available drivers
-// @route   GET /api/users/drivers/available
-// @access  Private (Admin only)
-const getAvailableDrivers = async (req, res) => {
-    try {
-        const drivers = await User.find({ 
-            role: 'driver',
-            status: 'available'
-        })
-            .select('-password')
-            .sort({ name: 1 });
-
-        res.status(200).json({
-            success: true,
-            count: drivers.length,
-            drivers
-        });
-    } catch (error) {
-        console.error('Get available drivers error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
-    }
-};
-
-// @desc    Get driver statistics
-// @route   GET /api/users/drivers/:id/stats
-// @access  Private (Admin, PM)
-const getDriverStats = async (req, res) => {
-    try {
-        const driver = await User.findById(req.params.id);
-
-        if (!driver || driver.role !== 'driver') {
-            return res.status(404).json({
-                success: false,
-                message: 'Driver not found'
-            });
-        }
-
-        // Get ride statistics
-        const totalRides = await Ride.countDocuments({ 
-            assignedDriver: driver._id 
-        });
-
-        const completedRides = await Ride.countDocuments({ 
-            assignedDriver: driver._id,
-            status: 'completed'
-        });
-
-        const activeRides = await Ride.countDocuments({ 
-            assignedDriver: driver._id,
-            status: { $in: ['assigned', 'in_progress'] }
-        });
-
-        // Get total distance
-        const distanceResult = await Ride.aggregate([
-            { $match: { assignedDriver: driver._id, status: 'completed' } },
-            { $group: { _id: null, totalDistance: { $sum: '$actualDistance' } } }
-        ]);
-
-        const totalDistance = distanceResult.length > 0 ? distanceResult[0].totalDistance : 0;
-
-        // Get monthly rides
-        const startOfMonth = new Date();
-        startOfMonth.setDate(1);
-        startOfMonth.setHours(0, 0, 0, 0);
-
-        const monthlyRides = await Ride.countDocuments({
-            assignedDriver: driver._id,
-            status: 'completed',
-            endTime: { $gte: startOfMonth }
-        });
-
-        res.status(200).json({
-            success: true,
-            driver: {
-                id: driver._id,
-                name: driver.name,
-                email: driver.email,
-                phone: driver.phone,
-                status: driver.status
-            },
-            stats: {
-                totalRides,
-                completedRides,
-                activeRides,
-                totalDistance: Math.round(totalDistance * 10) / 10,
-                monthlyRides
-            }
-        });
-    } catch (error) {
-        console.error('Get driver stats error:', error);
         res.status(500).json({
             success: false,
             message: 'Server error',
@@ -412,6 +317,13 @@ const resetUserPassword = async (req, res) => {
             return res.status(404).json({
                 success: false,
                 message: 'User not found'
+            });
+        }
+
+        if (!canManageUser(req.user, user) && user._id.toString() !== req.user._id.toString()) {
+            return res.status(403).json({
+                success: false,
+                message: 'You cannot reset the password of a user at or above your own role'
             });
         }
 
@@ -455,13 +367,9 @@ const getUserCounts = async (req, res) => {
         };
 
         counts.forEach(item => {
-            result.total += item.count;
             switch (item._id) {
                 case 'user':
                     result.users = item.count;
-                    break;
-                case 'driver':
-                    result.drivers = item.count;
                     break;
                 case 'admin':
                     result.admins = item.count;
@@ -469,16 +377,15 @@ const getUserCounts = async (req, res) => {
                 case 'project_manager':
                     result.projectManagers = item.count;
                     break;
+                default:
+                    return; // legacy roles are not counted
             }
+            result.total += item.count;
         });
 
-        // Get available drivers count
-        const availableDrivers = await User.countDocuments({
-            role: 'driver',
-            status: 'available'
-        });
-
-        result.availableDrivers = availableDrivers;
+        // Drivers are a separate resource now
+        result.drivers = await Driver.countDocuments({ isActive: true });
+        result.availableDrivers = result.drivers;
 
         res.status(200).json({
             success: true,
@@ -500,9 +407,6 @@ module.exports = {
     createUser,
     updateUser,
     deleteUser,
-    getDrivers,
-    getAvailableDrivers,
-    getDriverStats,
     resetUserPassword,
     getUserCounts
 };

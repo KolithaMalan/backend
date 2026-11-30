@@ -1,6 +1,27 @@
 const Vehicle = require('../models/Vehicle');
 const Ride = require('../models/Ride');
 const { getMonthRange } = require('../utils/helpers');
+const { BLOCKING_RIDE_STATUSES } = require('../config/config');
+
+// Bookings that haven't finished yet. Old "assigned" rides from the past no
+// longer block a vehicle from being edited or removed.
+const upcomingBookingsFor = (vehicleId) =>
+    Ride.countDocuments({
+        assignedVehicle: vehicleId,
+        status: { $in: BLOCKING_RIDE_STATUSES },
+        scheduledEnd: { $gt: new Date() }
+    });
+
+// Vehicles that are inside a booked slot right now
+const vehiclesBusyNow = async () => {
+    const now = new Date();
+    const ids = await Ride.distinct('assignedVehicle', {
+        status: { $in: BLOCKING_RIDE_STATUSES },
+        scheduledStart: { $lte: now },
+        scheduledEnd: { $gt: now }
+    });
+    return new Set(ids.filter(Boolean).map(String));
+};
 
 // @desc    Get all vehicles
 // @route   GET /api/vehicles
@@ -11,8 +32,8 @@ const getVehicles = async (req, res) => {
 
         let query = { isActive: true };
 
-        if (status) {
-            query.status = status;
+        if (status === 'maintenance') {
+            query.status = 'maintenance';
         }
 
         if (type) {
@@ -23,9 +44,20 @@ const getVehicles = async (req, res) => {
             query.vehicleNumber = { $regex: search, $options: 'i' };
         }
 
-        const vehicles = await Vehicle.find(query)
+        let vehicles = await Vehicle.find(query)
             .populate('currentDriver', 'name email phone')
             .sort({ vehicleNumber: 1 });
+
+        // Stored status is available/maintenance; "busy" is derived from bookings
+        const busy = await vehiclesBusyNow();
+        vehicles = vehicles.map((v) => {
+            const obj = v.toJSON();
+            if (obj.status !== 'maintenance') obj.status = busy.has(String(obj._id)) ? 'busy' : 'available';
+            return obj;
+        });
+        if (status === 'busy' || status === 'available') {
+            vehicles = vehicles.filter((v) => v.status === status);
+        }
 
         res.status(200).json({
             success: true,
@@ -144,19 +176,21 @@ const updateVehicle = async (req, res) => {
 
         if (type) vehicle.type = type;
         
-        // Status change validation
+        // Status change: only 'available' or 'maintenance' are stored.
+        // Whether a vehicle is busy depends on its bookings, not this field.
         if (status) {
-            if (status === 'available' && vehicle.status === 'busy') {
-                // Check if vehicle has active rides
-                const activeRides = await Ride.countDocuments({
-                    assignedVehicle: vehicle._id,
-                    status: { $in: ['assigned', 'in_progress'] }
+            if (!['available', 'maintenance'].includes(status)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Status must be 'available' or 'maintenance'"
                 });
-
-                if (activeRides > 0) {
+            }
+            if (status === 'maintenance' && vehicle.status !== 'maintenance') {
+                const upcoming = await upcomingBookingsFor(vehicle._id);
+                if (upcoming > 0) {
                     return res.status(400).json({
                         success: false,
-                        message: 'Cannot set status to available while vehicle has active rides'
+                        message: `Vehicle has ${upcoming} upcoming booking(s). Reassign them before setting maintenance.`
                     });
                 }
             }
@@ -194,16 +228,11 @@ const deleteVehicle = async (req, res) => {
             });
         }
 
-        // Check if vehicle has active rides
-        const activeRides = await Ride.countDocuments({
-            assignedVehicle: vehicle._id,
-            status: { $in: ['assigned', 'in_progress'] }
-        });
-
-        if (activeRides > 0) {
+        const upcoming = await upcomingBookingsFor(vehicle._id);
+        if (upcoming > 0) {
             return res.status(400).json({
                 success: false,
-                message: 'Cannot delete vehicle with active rides'
+                message: `Vehicle has ${upcoming} upcoming booking(s). Reassign them before removing it.`
             });
         }
 
@@ -232,7 +261,7 @@ const getAvailableVehicles = async (req, res) => {
     try {
         const vehicles = await Vehicle.find({
             isActive: true,
-            status: 'available'
+            status: { $ne: 'maintenance' }
         }).sort({ vehicleNumber: 1 });
 
         res.status(200).json({
@@ -399,9 +428,11 @@ const resetMonthlyMileage = async (req, res) => {
 const getVehicleCounts = async (req, res) => {
     try {
         const total = await Vehicle.countDocuments({ isActive: true });
-        const available = await Vehicle.countDocuments({ isActive: true, status: 'available' });
-        const busy = await Vehicle.countDocuments({ isActive: true, status: 'busy' });
         const maintenance = await Vehicle.countDocuments({ isActive: true, status: 'maintenance' });
+        const activeIds = await Vehicle.distinct('_id', { isActive: true, status: { $ne: 'maintenance' } });
+        const busyNow = await vehiclesBusyNow();
+        const busy = activeIds.filter((id) => busyNow.has(String(id))).length;
+        const available = activeIds.length - busy;
 
         res.status(200).json({
             success: true,
@@ -436,16 +467,11 @@ const setMaintenance = async (req, res) => {
             });
         }
 
-        // Check for active rides
-        const activeRides = await Ride.countDocuments({
-            assignedVehicle: vehicle._id,
-            status: { $in: ['assigned', 'in_progress'] }
-        });
-
-        if (activeRides > 0) {
+        const upcoming = await upcomingBookingsFor(vehicle._id);
+        if (upcoming > 0) {
             return res.status(400).json({
                 success: false,
-                message: 'Cannot set maintenance status while vehicle has active rides'
+                message: `Vehicle has ${upcoming} upcoming booking(s). Reassign them before setting maintenance.`
             });
         }
 

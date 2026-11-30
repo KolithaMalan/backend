@@ -1,8 +1,23 @@
+const mongoose = require('mongoose');
 const Ride = require('../models/Ride');
 const User = require('../models/User');
 const Vehicle = require('../models/Vehicle');
+const Driver = require('../models/Driver');
 const config = require('../config/config');
-const { calculateDistance, isWithinBookingWindow, isTodayOrFuture, generateId } = require('../utils/helpers');
+const { calculateDistance, generateId } = require('../utils/helpers');
+const {
+    isValidDateString,
+    isValidTimeString,
+    normalizeTime,
+    toInstant,
+    todayString,
+    addDays,
+    localTimeString,
+    rideSlot,
+    nextBookableSlot
+} = require('../utils/time');
+const { roleLevel } = require('../middleware/roleMiddleware');
+const { BookingError, assertNoConflicts, withBookingLocks, getAvailability } = require('../services/bookingService');
 const {
     notifyRideCreated,
     notifyPMApproved,
@@ -11,104 +26,93 @@ const {
     notifyAdminApproved,
     notifyRideRejected,
     notifyRideCompleted,
-   notifyPMAboutAdminApproval // ✅ NEW
+    safeSendEmail
 } = require('../services/notificationService');
+const { sendSMS } = require('../services/smsService');
+
+const ADMIN_LEVEL = roleLevel('admin');
+const isStaff = (user) => roleLevel(user?.role) >= ADMIN_LEVEL; // Admin or PM
+
+const REQUESTER_FIELDS = 'name email phone';
+const DRIVER_FIELDS = 'name phone email isActive';
+const VEHICLE_FIELDS = 'vehicleNumber type status';
+
+/** Requests created before this are hidden from the Admin / PM dashboards (not deleted). */
+const dashboardCutoff = () => new Date(Date.now() - config.DASHBOARD_VISIBLE_DAYS * 24 * 60 * 60 * 1000);
+
+const fail = (res, status, message, extra = {}) =>
+    res.status(status).json({ success: false, message, ...extra });
+
+const serverError = (res, label, error) => {
+    console.error(`${label}:`, error);
+    return fail(res, 500, 'Server error. Please try again.');
+};
+
+const handleBookingError = (res, error, label) => {
+    if (error instanceof BookingError) {
+        return fail(res, error.statusCode, error.message, error.details ? { conflicts: error.details } : {});
+    }
+    return serverError(res, label, error);
+};
+
+const populateRide = (query) => query
+    .populate('requester', REQUESTER_FIELDS)
+    .populate('assignedDriver', DRIVER_FIELDS)
+    .populate('assignedVehicle', VEHICLE_FIELDS);
 
 // @desc    Create new ride request
 // @route   POST /api/rides
 // @access  Private (All authenticated users)
 const createRide = async (req, res) => {
     try {
-        console.log('=== CREATE RIDE REQUEST ===');
-        console.log('User:', req.user?.email, '| Role:', req.user?.role);
-        console.log('Request body:', JSON.stringify(req.body, null, 2));
-        
         const {
             rideType,
             pickupLocation,
             destinationLocation,
             scheduledDate,
             scheduledTime,
-            requiredVehicleType  // ✅ ADD THIS
+            scheduledEndTime,
+            scheduledEndDate,
+            requiredVehicleType
         } = req.body;
-
         const requester = req.user;
 
-        // ✅ NEW: Validate required vehicle type
         const validVehicleTypes = ['van', 'cab', 'land_master'];
         if (!requiredVehicleType || !validVehicleTypes.includes(requiredVehicleType)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Please select a valid vehicle type (Van, Cab, or Land Master)'
-            });
+            return fail(res, 400, 'Please select a valid vehicle type (Van, Cab, or Land Master)');
         }
 
-        // Validate booking window (within 14 days)
-        if (!isWithinBookingWindow(scheduledDate)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Booking must be within 14 days from today'
-            });
+        // ---- Time slot validation (all in Sri Lanka time) ----
+        if (!isValidDateString(scheduledDate)) return fail(res, 400, 'Please provide a valid date (YYYY-MM-DD)');
+        if (!isValidTimeString(scheduledTime)) return fail(res, 400, 'Please provide a valid start time (HH:MM)');
+        // Older app versions don't send an end time: default to a 2-hour slot
+        const hasEndTime = scheduledEndTime !== undefined && scheduledEndTime !== null && scheduledEndTime !== '';
+        if (hasEndTime && !isValidTimeString(scheduledEndTime)) return fail(res, 400, 'Please provide a valid end time (HH:MM)');
+        if (scheduledEndDate && !isValidDateString(scheduledEndDate)) return fail(res, 400, 'Please provide a valid end date (YYYY-MM-DD)');
+
+        const today = todayString();
+        if (scheduledDate < today) return fail(res, 400, 'Cannot book rides for past dates');
+        if (scheduledDate > addDays(today, config.MAX_ADVANCE_BOOKING_DAYS)) {
+            return fail(res, 400, `Booking must be within ${config.MAX_ADVANCE_BOOKING_DAYS} days from today`);
         }
 
-        // Validate date is today or future
-        if (!isTodayOrFuture(scheduledDate)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Cannot book rides for past dates'
-            });
+        const start = toInstant(scheduledDate, scheduledTime);
+        const end = hasEndTime
+            ? toInstant(scheduledEndDate || scheduledDate, scheduledEndTime)
+            : new Date(start.getTime() + config.LEGACY_RIDE_DURATION_MINUTES * 60000);
+
+        if (end <= start) return fail(res, 400, 'End time must be after the start time');
+
+        const earliest = nextBookableSlot();
+        if (start < earliest) {
+            return fail(res, 400, `Cannot book rides for past times. Earliest available time is ${localTimeString(earliest)}`);
         }
 
-// ✅ UPDATED: Validate time - must be next 30-minute slot or later
-const now = new Date();
-const scheduledDateObj = new Date(scheduledDate);
-
-const isToday = 
-    scheduledDateObj.getFullYear() === now.getFullYear() &&
-    scheduledDateObj.getMonth() === now.getMonth() &&
-    scheduledDateObj.getDate() === now.getDate();
-
-if (isToday && scheduledTime) {
-    const currentHour = now.getHours();
-    const currentMinutes = now.getMinutes();
-    
-    // Calculate next available slot
-    let nextSlotHour = currentHour;
-    let nextSlotMinute;
-    
-    if (currentMinutes >= 0 && currentMinutes <= 29) {
-        nextSlotMinute = 30;
-    } else {
-        nextSlotMinute = 0;
-        nextSlotHour += 1;
-    }
-    
-    // Parse selected time
-    const [selectedHour, selectedMinute] = scheduledTime.split(':').map(Number);
-    
-    // Check if selected time is before the next available slot
-    const selectedTotalMinutes = selectedHour * 60 + selectedMinute;
-    const nextSlotTotalMinutes = nextSlotHour * 60 + nextSlotMinute;
-    
-    if (selectedTotalMinutes < nextSlotTotalMinutes) {
-        const hour12 = nextSlotHour === 0 ? 12 : nextSlotHour > 12 ? nextSlotHour - 12 : nextSlotHour;
-        const ampm = nextSlotHour < 12 ? 'AM' : 'PM';
-        
-        return res.status(400).json({
-            success: false,
-            message: `Cannot book rides for past times. Earliest available time is ${hour12}:${nextSlotMinute.toString().padStart(2, '0')} ${ampm}`
-        });
-    }
-}
-
-        // Calculate distance
+        // ---- Distance ----
         let baseDistance;
-
-        if (req.body.distance && !isNaN(req.body.distance)) {
+        if (req.body.distance !== undefined && req.body.distance !== null && !isNaN(req.body.distance)) {
             baseDistance = parseFloat(req.body.distance);
-            console.log('Using provided distance from Google Maps:', baseDistance);
         } else {
-            console.log('Calculating straight-line distance as fallback');
             baseDistance = calculateDistance(
                 pickupLocation.coordinates.lat,
                 pickupLocation.coordinates.lng,
@@ -116,38 +120,25 @@ if (isToday && scheduledTime) {
                 destinationLocation.coordinates.lng
             );
         }
-
         const calculatedDistance = rideType === 'return' ? baseDistance * 2 : baseDistance;
 
-        console.log(`Base distance: ${baseDistance} km, Calculated distance (${rideType}): ${calculatedDistance} km`);
-        console.log(`Required Vehicle Type: ${requiredVehicleType}`);  // ✅ ADD LOG
-
-        // Determine approval flow
-        let status;
+        // ---- Approval flow (unchanged) ----
+        // PM's own requests are approved straight away. Otherwise the Admin
+        // approves; rides over the threshold also involve the PM.
+        let status = 'awaiting_admin';
         let requiresPMApproval = false;
         let isPMApproved = false;
 
         if (requester.role === 'project_manager') {
             status = 'approved';
             isPMApproved = true;
-        } else {
-            if (calculatedDistance > config.PM_APPROVAL_THRESHOLD_KM) {
-                status = 'awaiting_admin';
-                requiresPMApproval = true;
-            } else {
-                status = 'awaiting_admin';
-            }
+        } else if (calculatedDistance > config.PM_APPROVAL_THRESHOLD_KM) {
+            requiresPMApproval = true;
         }
 
-        // Generate unique ride ID
         let rideId = generateId(6);
-        let existingRide = await Ride.findOne({ rideId });
-        while (existingRide) {
-            rideId = generateId(6);
-            existingRide = await Ride.findOne({ rideId });
-        }
+        while (await Ride.exists({ rideId })) rideId = generateId(6);
 
-        // Create ride - ✅ ADD requiredVehicleType
         const ride = await Ride.create({
             rideId,
             requester: requester._id,
@@ -158,17 +149,19 @@ if (isToday && scheduledTime) {
             distance: baseDistance,
             calculatedDistance,
             scheduledDate,
-            scheduledTime,
-            requiredVehicleType,  // ✅ ADD THIS
+            scheduledTime: normalizeTime(scheduledTime),
+            scheduledEndTime: hasEndTime ? normalizeTime(scheduledEndTime) : localTimeString(end),
+            scheduledStart: start,
+            scheduledEnd: end,
+            requiredVehicleType,
             status,
             requiresPMApproval,
             isPMApproved
         });
 
-        // Populate requester info
-        await ride.populate('requester', 'name email phone');
+        await ride.populate('requester', REQUESTER_FIELDS);
 
-        // Send notifications
+        // Notifications are best-effort and never fail the request
         await notifyRideCreated(ride, requester);
 
         res.status(201).json({
@@ -177,337 +170,234 @@ if (isToday && scheduledTime) {
             ride
         });
     } catch (error) {
-        console.error('Create ride error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error creating ride',
-            error: error.message
-        });
+        return serverError(res, 'Create ride error', error);
     }
 };
 
-// @desc    Get all rides (with filters based on role)
+// @desc    Get rides (filtered by role)
 // @route   GET /api/rides
 // @access  Private
 const getRides = async (req, res) => {
     try {
-        const { status, startDate, endDate, page = 1, limit = 10 } = req.query;
+        const { status, startDate, endDate } = req.query;
+        const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 200);
         const user = req.user;
 
-        let query = {};
+        const query = {};
 
-        // Role-based filtering
-        switch (user.role) {
-            case 'user':
-                // Users see only their own rides
-                query.requester = user._id;
-                break;
-            case 'driver':
-                // Drivers see rides assigned to them
-                query.assignedDriver = user._id;
-                break;
-            case 'admin':
-                // Admin sees all rides
-                break;
-            case 'project_manager':
-                // PM sees rides awaiting their approval + their own rides
-                query.$or = [
-                    { status: 'awaiting_pm' },
-                    { requester: user._id },
-                    { requiresPMApproval: true }
-                ];
-                break;
+        if (isStaff(user)) {
+            // Admin and PM see every request, except ones older than the dashboard window
+            query.createdAt = { $gte: dashboardCutoff() };
+        } else {
+            // Requestors see only their own requests
+            query.requester = user._id;
         }
 
-        // Status filter
         if (status) {
-            if (Array.isArray(status)) {
-                query.status = { $in: status };
-            } else {
-                query.status = status;
-            }
+            query.status = Array.isArray(status) ? { $in: status } : status;
         }
 
-        // Date range filter
         if (startDate || endDate) {
             query.scheduledDate = {};
             if (startDate) query.scheduledDate.$gte = new Date(startDate);
             if (endDate) query.scheduledDate.$lte = new Date(endDate);
         }
 
-        const skip = (page - 1) * limit;
-
-        const rides = await Ride.find(query)
-            .populate('requester', 'name email phone')
-            .populate('assignedDriver', 'name email phone status')
-            .populate('assignedVehicle', 'vehicleNumber type status')
-            .sort({ createdAt: -1 })
-            .skip(skip)
-            .limit(parseInt(limit));
-
-        const total = await Ride.countDocuments(query);
+        const [rides, total] = await Promise.all([
+            populateRide(Ride.find(query))
+                .sort({ createdAt: -1 })
+                .skip((page - 1) * limit)
+                .limit(limit),
+            Ride.countDocuments(query)
+        ]);
 
         res.status(200).json({
             success: true,
             count: rides.length,
             total,
             totalPages: Math.ceil(total / limit),
-            currentPage: parseInt(page),
+            currentPage: page,
             rides
         });
     } catch (error) {
-        console.error('Get rides error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error fetching rides',
-            error: error.message
-        });
+        return serverError(res, 'Get rides error', error);
     }
 };
 
-// @desc    Get single ride by ID
+// @desc    Get single ride
 // @route   GET /api/rides/:id
-// @access  Private
+// @access  Private (owner, Admin, PM)
 const getRide = async (req, res) => {
     try {
-        const ride = await Ride.findById(req.params.id)
-            .populate('requester', 'name email phone')
-            .populate('assignedDriver', 'name email phone status')
-            .populate('assignedVehicle', 'vehicleNumber type status')
+        if (!mongoose.isValidObjectId(req.params.id)) return fail(res, 404, 'Ride not found');
+
+        const ride = await populateRide(Ride.findById(req.params.id))
             .populate('approvedBy.pm.user', 'name')
             .populate('approvedBy.admin.user', 'name')
-            .populate('rejectedBy.user', 'name');
+            .populate('rejectedBy.user', 'name')
+            .populate('completedBy', 'name');
 
-        if (!ride) {
-            return res.status(404).json({
-                success: false,
-                message: 'Ride not found'
-            });
+        if (!ride) return fail(res, 404, 'Ride not found');
+
+        const ownerId = ride.requester?._id?.toString();
+        if (!isStaff(req.user) && ownerId !== req.user._id.toString()) {
+            return fail(res, 403, 'Not authorized to view this ride');
         }
 
-        res.status(200).json({
-            success: true,
-            ride
-        });
+        res.status(200).json({ success: true, ride });
     } catch (error) {
-        console.error('Get ride error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error fetching ride',
-            error: error.message
-        });
+        return serverError(res, 'Get ride error', error);
     }
 };
 
-
+// @desc    Long-distance rides waiting for the PM
 // @route   GET /api/rides/awaiting-pm
-// @access  Private (PM only)
-// @desc    Get rides awaiting PM approval
-// @route   GET /api/rides/awaiting-pm
-// @access  Private (PM only)
-// @desc    Get rides awaiting PM approval
-// @route   GET /api/rides/awaiting-pm
-// @access  Private (PM only)
+// @access  Private (PM)
 const getRidesAwaitingPM = async (req, res) => {
     try {
-        // ✅ NEW: PM sees long-distance rides with status awaiting_admin that aren't approved yet
-        const rides = await Ride.find({ 
+        const rides = await Ride.find({
             status: 'awaiting_admin',
             requiresPMApproval: true,
-            isPMApproved: false, // Not yet approved by PM
-            isAdminApproved: false // Not yet approved by Admin
+            isPMApproved: false,
+            isAdminApproved: false,
+            createdAt: { $gte: dashboardCutoff() }
         })
-            .populate('requester', 'name email phone')
+            .populate('requester', REQUESTER_FIELDS)
             .sort({ createdAt: -1 });
 
-        res.status(200).json({
-            success: true,
-            count: rides.length,
-            rides
-        });
+        res.status(200).json({ success: true, count: rides.length, rides });
     } catch (error) {
-        console.error('Get PM rides error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return serverError(res, 'Get PM rides error', error);
     }
 };
 
-// @desc    Get rides awaiting Admin approval
+// @desc    Rides waiting for Admin approval
 // @route   GET /api/rides/awaiting-admin
-// @access  Private (Admin only)
+// @access  Private (Admin, PM)
 const getRidesAwaitingAdmin = async (req, res) => {
     try {
-        const rides = await Ride.find({ status: 'awaiting_admin' })
-            .populate('requester', 'name email phone')
+        const rides = await Ride.find({
+            status: 'awaiting_admin',
+            createdAt: { $gte: dashboardCutoff() }
+        })
+            .populate('requester', REQUESTER_FIELDS)
             .sort({ createdAt: -1 });
 
-        res.status(200).json({
-            success: true,
-            count: rides.length,
-            rides
-        });
+        res.status(200).json({ success: true, count: rides.length, rides });
     } catch (error) {
-        console.error('Get admin rides error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return serverError(res, 'Get admin rides error', error);
     }
 };
 
-// @desc    Get approved rides ready for assignment
+// @desc    Approved rides waiting for a vehicle + driver
 // @route   GET /api/rides/ready-for-assignment
-// @access  Private (Admin only)
+// @access  Private (Admin, PM)
 const getRidesReadyForAssignment = async (req, res) => {
     try {
-        const rides = await Ride.find({ 
-            status: { $in: ['approved', 'pm_approved'] }
+        const rides = await Ride.find({
+            status: { $in: ['approved', 'pm_approved'] },
+            createdAt: { $gte: dashboardCutoff() }
         })
-            .populate('requester', 'name email phone')
-            .sort({ scheduledDate: 1, scheduledTime: 1 });
+            .populate('requester', REQUESTER_FIELDS)
+            .sort({ scheduledStart: 1, scheduledDate: 1, scheduledTime: 1 });
 
-        res.status(200).json({
-            success: true,
-            count: rides.length,
-            rides
-        });
+        res.status(200).json({ success: true, count: rides.length, rides });
     } catch (error) {
-        console.error('Get assignment rides error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return serverError(res, 'Get assignment rides error', error);
     }
 };
 
-// @desc    PM approve ride
+// @desc    PM approves a long-distance ride
 // @route   PUT /api/rides/:id/pm-approve
-// @access  Private (PM only)
-// @desc    PM approve ride
-// @route   PUT /api/rides/:id/pm-approve
-// @access  Private (PM only)
+// @access  Private (PM)
 const pmApproveRide = async (req, res) => {
     try {
-        const ride = await Ride.findById(req.params.id);
+        const ride = await Ride.findOneAndUpdate(
+            {
+                _id: req.params.id,
+                status: { $in: ['awaiting_admin', 'awaiting_pm'] },
+                requiresPMApproval: true
+            },
+            {
+                $set: {
+                    status: 'approved',
+                    isPMApproved: true,
+                    'approvedBy.pm.user': req.user._id,
+                    'approvedBy.pm.approvedAt': new Date()
+                }
+            },
+            { returnDocument: 'after' }
+        );
 
         if (!ride) {
-            return res.status(404).json({
-                success: false,
-                message: 'Ride not found'
-            });
+            const exists = await Ride.findById(req.params.id).select('status requiresPMApproval');
+            if (!exists) return fail(res, 404, 'Ride not found');
+            if (!exists.requiresPMApproval) return fail(res, 400, 'This ride does not require PM approval');
+            return fail(res, 400, 'This ride is not awaiting PM approval');
         }
 
-        // ✅ Allow PM to approve if status is awaiting_admin (new dual approval system)
-        if (ride.status !== 'awaiting_admin' && ride.status !== 'awaiting_pm') {
-            return res.status(400).json({
-                success: false,
-                message: 'This ride is not awaiting PM approval'
-            });
-        }
-
-        // Must be a long-distance ride
-        if (!ride.requiresPMApproval) {
-            return res.status(400).json({
-                success: false,
-                message: 'This ride does not require PM approval'
-            });
-        }
-
-        // ✅ Update ride status - goes directly to assignment (no admin approval needed)
-        ride.status = 'approved';
-        ride.isPMApproved = true;
-        ride.approvedBy.pm.user = req.user._id;
-        ride.approvedBy.pm.approvedAt = new Date();
-        await ride.save();
-
-        // Populate for response
-        await ride.populate('requester', 'name email phone');
-
-        // Send notifications
+        await ride.populate('requester', REQUESTER_FIELDS);
         await notifyPMApproved(ride, req.user);
 
         res.status(200).json({
             success: true,
-            message: 'Ride approved successfully. Admin can now assign driver and vehicle.',
+            message: 'Ride approved successfully. A vehicle and driver can now be assigned.',
             ride
         });
     } catch (error) {
-        console.error('PM approve error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return serverError(res, 'PM approve error', error);
     }
 };
 
-// @desc    PM reject ride
+// @desc    PM rejects a long-distance ride
 // @route   PUT /api/rides/:id/pm-reject
-// @access  Private (PM only)
+// @access  Private (PM)
 const pmRejectRide = async (req, res) => {
     try {
-        const { reason } = req.body;
-        const ride = await Ride.findById(req.params.id);
+        const reason = (req.body.reason || '').trim();
+
+        const ride = await Ride.findOneAndUpdate(
+            {
+                _id: req.params.id,
+                status: { $in: ['awaiting_admin', 'awaiting_pm'] },
+                requiresPMApproval: true
+            },
+            {
+                $set: {
+                    status: 'rejected',
+                    'rejectedBy.user': req.user._id,
+                    'rejectedBy.role': 'project_manager',
+                    'rejectedBy.rejectedAt': new Date(),
+                    'rejectedBy.reason': reason || null
+                }
+            },
+            { returnDocument: 'after' }
+        );
 
         if (!ride) {
-            return res.status(404).json({
-                success: false,
-                message: 'Ride not found'
-            });
+            const exists = await Ride.findById(req.params.id).select('status requiresPMApproval');
+            if (!exists) return fail(res, 404, 'Ride not found');
+            if (!exists.requiresPMApproval) return fail(res, 400, 'This ride does not require PM approval');
+            return fail(res, 400, 'This ride cannot be rejected at this stage');
         }
 
-        // ✅ UPDATED: Allow PM to reject if status is awaiting_admin AND requires PM approval
-        if (ride.status !== 'awaiting_pm' && ride.status !== 'awaiting_admin') {
-            return res.status(400).json({
-                success: false,
-                message: 'This ride cannot be rejected at this stage'
-            });
-        }
+        await ride.populate('requester', REQUESTER_FIELDS);
+        await notifyRideRejected(ride, req.user, reason);
 
-        // ✅ Check if PM approval is required
-        if (!ride.requiresPMApproval) {
-            return res.status(400).json({
-                success: false,
-                message: 'This ride does not require PM approval'
-            });
-        }
-
-        // ✅ Update ride status
-        ride.status = 'rejected';
-        ride.rejectedBy.user = req.user._id;
-        ride.rejectedBy.role = 'project_manager'; // ✅ ADD ROLE
-        ride.rejectedBy.rejectedAt = new Date();
-        ride.rejectedBy.reason = reason || null;
-        await ride.save();
-
-        // ✅ Populate for notifications
-        await ride.populate('requester', 'name email phone');
-
-        // ✅ Notify requester about rejection
-        await notifyRideRejected(ride, req.user);
-
-        // ✅ NEW: Notify Admin that PM rejected the ride
+        // Let the Admin know (best-effort)
         const admin = await User.findOne({ email: config.HARDCODED_USERS.ADMIN.email });
         if (admin) {
-            const { sendEmail, emailTemplates } = require('../services/emailService');
-            const { sendSMS } = require('../services/smsService');
-            
-            // Email to Admin
-            await sendEmail({
+            await safeSendEmail({
                 to: admin.email,
                 subject: `PM Rejected Ride #${ride.rideId}`,
                 html: `
                     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
-                        <h2 style="color: #c62828;">PM Rejected Ride Request</h2>
+                        <h2 style="color: #b42318;">PM Rejected Ride Request</h2>
                         <p>Project Manager ${req.user.name} has rejected ride request #${ride.rideId}.</p>
                         <div style="background: #f5f5f5; padding: 15px; border-radius: 8px; margin: 20px 0;">
                             <p><strong>Ride ID:</strong> ${ride.rideId}</p>
-                            <p><strong>Requester:</strong> ${ride.requester.name}</p>
+                            <p><strong>Requester:</strong> ${ride.requester?.name || 'N/A'}</p>
                             <p><strong>Distance:</strong> ${ride.calculatedDistance} km</p>
                             <p><strong>Date:</strong> ${new Date(ride.scheduledDate).toLocaleDateString()}</p>
                             ${reason ? `<p><strong>Reason:</strong> ${reason}</p>` : ''}
@@ -515,14 +405,10 @@ const pmRejectRide = async (req, res) => {
                     </div>
                 `
             });
-            
-            // SMS to Admin
             await sendSMS({
                 to: admin.phone,
                 message: `RideManager: PM rejected ride #${ride.rideId} (${ride.calculatedDistance}km). ${reason ? 'Reason: ' + reason.substring(0, 80) : ''}`
             });
-
-            console.log(`✅ Admin notified of PM rejection for ride #${ride.rideId}`);
         }
 
         res.status(200).json({
@@ -531,166 +417,116 @@ const pmRejectRide = async (req, res) => {
             ride
         });
     } catch (error) {
-        console.error('PM reject error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return serverError(res, 'PM reject error', error);
     }
 };
 
-// @desc    Admin approve ride
+// @desc    Admin (or PM) approves a ride
 // @route   PUT /api/rides/:id/admin-approve
-// @access  Private (Admin only)
+// @access  Private (Admin, PM)
 const adminApproveRide = async (req, res) => {
     try {
-        const { note } = req.body;
+        const note = (req.body.note || '').trim();
         const ride = await Ride.findById(req.params.id);
 
-        if (!ride) {
-            return res.status(404).json({
-                success: false,
-                message: 'Ride not found'
-            });
+        if (!ride) return fail(res, 404, 'Ride not found');
+        if (ride.status !== 'awaiting_admin') return fail(res, 400, 'This ride is not awaiting admin approval');
+
+        if (ride.requiresPMApproval && !note) {
+            return fail(res, 400, `Approval note is required for long-distance rides (>${config.PM_APPROVAL_THRESHOLD_KM}km)`);
         }
 
-        if (ride.status !== 'awaiting_admin') {
-            return res.status(400).json({
-                success: false,
-                message: 'This ride is not awaiting admin approval'
-            });
-        }
+        const update = {
+            status: 'approved',
+            isAdminApproved: true,
+            'approvedBy.admin.user': req.user._id,
+            'approvedBy.admin.approvedAt': new Date()
+        };
+        if (ride.requiresPMApproval) update['approvedBy.admin.note'] = note;
 
-        // ✅ Check if note is required for long-distance rides
-        if (ride.requiresPMApproval) {
-            // Long distance ride - note is REQUIRED
-            if (!note || note.trim() === '') {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Approval note is required for long-distance rides (>15km)'
-                });
-            }
-            
-            // Save the note
-            ride.approvedBy.admin.note = note.trim();
-        }
+        // Conditional update so two approvers clicking at once can't double-approve
+        const updated = await Ride.findOneAndUpdate(
+            { _id: ride._id, status: 'awaiting_admin' },
+            { $set: update },
+            { returnDocument: 'after' }
+        );
+        if (!updated) return fail(res, 409, 'This ride was just updated by someone else. Please refresh.');
 
-        // Approve the ride
-        ride.status = 'approved';
-        ride.isAdminApproved = true;
-        ride.approvedBy.admin.user = req.user._id;
-        ride.approvedBy.admin.approvedAt = new Date();
-        await ride.save();
-
-        await ride.populate('requester', 'name email phone');
-
-        // ✅ Send notifications (PM + User for long distance, User only for regular)
-        await notifyAdminApproved(ride, req.user, note || 'No note provided');
+        await updated.populate('requester', REQUESTER_FIELDS);
+        await notifyAdminApproved(updated, req.user, note || 'No note provided');
 
         res.status(200).json({
             success: true,
-            message: 'Ride approved. You can now assign driver and vehicle.',
-            ride
+            message: 'Ride approved. You can now assign a vehicle and driver.',
+            ride: updated
         });
     } catch (error) {
-        console.error('Admin approve error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return serverError(res, 'Admin approve error', error);
     }
 };
 
-// @desc    Admin reject ride
+// @desc    Admin (or PM) rejects a ride
 // @route   PUT /api/rides/:id/admin-reject
-// @access  Private (Admin only)
-// @desc    Admin reject ride
-// @route   PUT /api/rides/:id/admin-reject
-// @access  Private (Admin only)
+// @access  Private (Admin, PM)
 const adminRejectRide = async (req, res) => {
     try {
-        const { reason } = req.body;
+        const reason = (req.body.reason || '').trim();
 
-        // ✅ NEW: Require rejection reason
-        if (!reason || reason.trim() === '') {
-            return res.status(400).json({
-                success: false,
-                message: 'Rejection reason is required'
-            });
-        }
+        if (!reason) return fail(res, 400, 'Rejection reason is required');
+        if (reason.length < 10) return fail(res, 400, 'Please provide a more detailed reason (at least 10 characters)');
 
-        if (reason.trim().length < 10) {
-            return res.status(400).json({
-                success: false,
-                message: 'Please provide a more detailed reason (at least 10 characters)'
-            });
-        }
-
-        const ride = await Ride.findById(req.params.id);
+        const ride = await Ride.findOneAndUpdate(
+            { _id: req.params.id, status: { $in: ['awaiting_admin', 'approved', 'pm_approved'] } },
+            {
+                $set: {
+                    status: 'rejected',
+                    'rejectedBy.user': req.user._id,
+                    'rejectedBy.role': req.user.role,
+                    'rejectedBy.rejectedAt': new Date(),
+                    'rejectedBy.reason': reason
+                }
+            },
+            { returnDocument: 'after' }
+        );
 
         if (!ride) {
-            return res.status(404).json({
-                success: false,
-                message: 'Ride not found'
-            });
+            const exists = await Ride.exists({ _id: req.params.id });
+            return exists
+                ? fail(res, 400, 'This ride cannot be rejected at this stage')
+                : fail(res, 404, 'Ride not found');
         }
 
-        if (!['awaiting_admin', 'approved', 'pm_approved'].includes(ride.status)) {
-            return res.status(400).json({
-                success: false,
-                message: 'This ride cannot be rejected at this stage'
-            });
-        }
+        await ride.populate('requester', REQUESTER_FIELDS);
+        await notifyRideRejected(ride, req.user, reason);
 
-        ride.status = 'rejected';
-        ride.rejectedBy.user = req.user._id;
-        ride.rejectedBy.role = 'admin';
-        ride.rejectedBy.rejectedAt = new Date();
-        ride.rejectedBy.reason = reason.trim();  // ✅ Save the reason
-        await ride.save();
-
-        // ✅ Populate for notifications
-        await ride.populate('requester', 'name email phone');
-
-        // Send rejection notification to requester WITH REASON
-        await notifyRideRejected(ride, req.user, reason.trim());
-
-        // If it was a long-distance ride, notify PM
-        if (ride.requiresPMApproval) {
+        // Long-distance ride rejected by the Admin: let the PM know (best-effort)
+        if (ride.requiresPMApproval && req.user.role !== 'project_manager') {
             const pm = await User.findOne({ email: config.HARDCODED_USERS.PROJECT_MANAGER.email });
             if (pm) {
-                const { sendEmail } = require('../services/emailService');
-                const { sendSMS } = require('../services/smsService');
-                
-                await sendEmail({
+                await safeSendEmail({
                     to: pm.email,
                     subject: `Admin Rejected Ride #${ride.rideId}`,
                     html: `
                         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
-                            <h2 style="color: #c62828;">Admin Rejected Long Distance Ride</h2>
+                            <h2 style="color: #b42318;">Admin Rejected Long Distance Ride</h2>
                             <p>Admin ${req.user.name} has rejected ride request #${ride.rideId}.</p>
                             <div style="background: #f5f5f5; padding: 15px; border-radius: 8px; margin: 20px 0;">
                                 <p><strong>Ride ID:</strong> #${ride.rideId}</p>
-                                <p><strong>Requester:</strong> ${ride.requester.name}</p>
+                                <p><strong>Requester:</strong> ${ride.requester?.name || 'N/A'}</p>
                                 <p><strong>Distance:</strong> ${ride.calculatedDistance} km</p>
                                 <p><strong>Date:</strong> ${new Date(ride.scheduledDate).toLocaleDateString()}</p>
                             </div>
-                            <div style="background: #ffebee; padding: 15px; border-radius: 8px; border-left: 4px solid #c62828;">
-                                <h4 style="color: #c62828; margin-top: 0;">Rejection Reason:</h4>
-                                <p style="margin: 0;">${reason.trim()}</p>
+                            <div style="background: #fef3f2; padding: 15px; border-radius: 8px; border-left: 4px solid #b42318;">
+                                <h4 style="color: #b42318; margin-top: 0;">Rejection Reason:</h4>
+                                <p style="margin: 0;">${reason}</p>
                             </div>
                         </div>
                     `
                 });
-                
                 await sendSMS({
                     to: pm.phone,
-                    message: `RideManager: Admin rejected ride #${ride.rideId} (${ride.calculatedDistance}km). Reason: ${reason.trim().substring(0, 80)}${reason.length > 80 ? '...' : ''}`
+                    message: `RideManager: Admin rejected ride #${ride.rideId} (${ride.calculatedDistance}km). Reason: ${reason.substring(0, 80)}${reason.length > 80 ? '...' : ''}`
                 });
-
-                console.log(`✅ PM notified of Admin rejection for ride #${ride.rideId}`);
             }
         }
 
@@ -700,603 +536,239 @@ const adminRejectRide = async (req, res) => {
             ride
         });
     } catch (error) {
-        console.error('Admin reject error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return serverError(res, 'Admin reject error', error);
     }
 };
 
-// @desc    Assign driver and vehicle to ride
+// @desc    Assign a vehicle + driver. Both become busy for the ride's slot.
 // @route   PUT /api/rides/:id/assign
-// @access  Private (Admin only)
+// @access  Private (Admin, PM)
 const assignDriverAndVehicle = async (req, res) => {
     try {
         const { driverId, vehicleId } = req.body;
 
         const ride = await Ride.findById(req.params.id);
-        if (!ride) {
-            return res.status(404).json({
-                success: false,
-                message: 'Ride not found'
-            });
-        }
-
+        if (!ride) return fail(res, 404, 'Ride not found');
         if (!['approved', 'pm_approved'].includes(ride.status)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Ride must be approved before assignment'
-            });
+            return fail(res, 400, 'Ride must be approved before assignment');
         }
 
-        // Get driver
-        const driver = await User.findById(driverId);
-        if (!driver || driver.role !== 'driver') {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid driver selected'
-            });
-        }
+        const { start, end } = rideSlot(ride);
+        if (!start) return fail(res, 400, 'This ride has no valid scheduled time');
 
-        // Get vehicle
-        const vehicle = await Vehicle.findById(vehicleId);
-        if (!vehicle) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid vehicle selected'
-            });
-        }
+        const { vehicle, driver } = await withBookingLocks({ vehicleId, driverId }, async (lockedVehicle, lockedDriver) => {
+            await assertNoConflicts({ vehicle: lockedVehicle, driver: lockedDriver, start, end, excludeRideId: ride._id });
 
-        // Check if driver is available at that time
-        const conflictingRide = await Ride.findOne({
-            assignedDriver: driverId,
-            scheduledDate: ride.scheduledDate,
-            scheduledTime: ride.scheduledTime,
-            status: { $in: ['assigned', 'in_progress'] },
-            _id: { $ne: ride._id }
+            // Conditional write: if someone else assigned this ride meanwhile, stop.
+            const updated = await Ride.findOneAndUpdate(
+                { _id: ride._id, status: { $in: ['approved', 'pm_approved'] } },
+                {
+                    $set: {
+                        assignedDriver: lockedDriver._id,
+                        assignedVehicle: lockedVehicle._id,
+                        assignedBy: req.user._id,
+                        status: 'assigned',
+                        scheduledStart: start,
+                        scheduledEnd: end
+                    }
+                }
+            );
+            if (!updated) throw new BookingError('This ride was just assigned by someone else. Please refresh.', 409);
+
+            return { vehicle: lockedVehicle, driver: lockedDriver };
         });
 
-        if (conflictingRide) {
-            return res.status(400).json({
-                success: false,
-                message: `Driver is already assigned to another ride at this time (Ride #${conflictingRide.rideId})`
-            });
-        }
-
-        // Check if vehicle is available at that time
-        const vehicleConflict = await Ride.findOne({
-            assignedVehicle: vehicleId,
-            scheduledDate: ride.scheduledDate,
-            scheduledTime: ride.scheduledTime,
-            status: { $in: ['assigned', 'in_progress'] },
-            _id: { $ne: ride._id }
-        });
-
-        if (vehicleConflict) {
-            return res.status(400).json({
-                success: false,
-                message: `Vehicle is already assigned to another ride at this time (Ride #${vehicleConflict.rideId})`
-            });
-        }
-
-        // Update ride
-        ride.assignedDriver = driverId;
-        ride.assignedVehicle = vehicleId;
-        ride.status = 'assigned';
-        await ride.save();
-
-        // Update driver status to busy
-        driver.status = 'busy';
-        driver.currentRide = ride._id;
-        driver.assignedVehicle = vehicleId;
-        await driver.save();
-
-        // Update vehicle status to busy
-        vehicle.status = 'busy';
-        vehicle.currentDriver = driverId;
-        vehicle.currentRide = ride._id;
-        await vehicle.save();
-
-        // Populate for response
-        await ride.populate('requester', 'name email phone');
-        await ride.populate('assignedDriver', 'name email phone');
-        await ride.populate('assignedVehicle', 'vehicleNumber type');
-
-        // Send notifications
-        await notifyRideAssigned(ride, driver, vehicle);
+        const populated = await populateRide(Ride.findById(ride._id));
+        await notifyRideAssigned(populated, driver, vehicle);
 
         res.status(200).json({
             success: true,
-            message: 'Driver and vehicle assigned successfully',
-            ride
+            message: `Vehicle ${vehicle.vehicleNumber} and driver ${driver.name} assigned`,
+            ride: populated
         });
     } catch (error) {
-        console.error('Assign error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return handleBookingError(res, error, 'Assign error');
     }
 };
 
-// @desc    Reassign driver and vehicle (change assignment)
+// @desc    Change the vehicle and/or driver of an assigned ride
 // @route   PUT /api/rides/:id/reassign
-// @access  Private (Admin only)
+// @access  Private (Admin, PM)
 const reassignDriverAndVehicle = async (req, res) => {
     try {
         const { driverId, vehicleId } = req.body;
 
         const ride = await Ride.findById(req.params.id)
-            .populate('assignedDriver', 'name email phone')
-            .populate('assignedVehicle', 'vehicleNumber');
+            .populate('assignedDriver', DRIVER_FIELDS)
+            .populate('assignedVehicle', VEHICLE_FIELDS);
 
-        if (!ride) {
-            return res.status(404).json({
-                success: false,
-                message: 'Ride not found'
-            });
-        }
+        if (!ride) return fail(res, 404, 'Ride not found');
+        if (ride.status !== 'assigned') return fail(res, 400, 'Only assigned rides can be reassigned');
 
-        if (ride.status !== 'assigned') {
-            return res.status(400).json({
-                success: false,
-                message: 'Only assigned rides can be reassigned'
-            });
-        }
-
-        // Store old driver and vehicle info
         const oldDriver = ride.assignedDriver;
         const oldVehicle = ride.assignedVehicle;
+        const { start, end } = rideSlot(ride);
 
-        // Get new driver
-        const newDriver = await User.findById(driverId);
-        if (!newDriver || newDriver.role !== 'driver') {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid driver selected'
-            });
-        }
+        const { vehicle, driver } = await withBookingLocks({ vehicleId, driverId }, async (lockedVehicle, lockedDriver) => {
+            // The ride itself is excluded, so keeping the same car or driver is fine
+            await assertNoConflicts({ vehicle: lockedVehicle, driver: lockedDriver, start, end, excludeRideId: ride._id });
 
-        // Get new vehicle
-        const newVehicle = await Vehicle.findById(vehicleId);
-        if (!newVehicle) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid vehicle selected'
-            });
-        }
-
-        // Check conflicts for new driver (if different)
-        if (driverId !== oldDriver._id.toString()) {
-            const driverConflict = await Ride.findOne({
-                assignedDriver: driverId,
-                scheduledDate: ride.scheduledDate,
-                scheduledTime: ride.scheduledTime,
-                status: { $in: ['assigned', 'in_progress'] },
-                _id: { $ne: ride._id }
-            });
-
-            if (driverConflict) {
-                return res.status(400).json({
-                    success: false,
-                    message: `New driver is already assigned to another ride at this time`
-                });
-            }
-        }
-
-        // Check conflicts for new vehicle (if different)
-        if (vehicleId !== oldVehicle._id.toString()) {
-            const vehicleConflict = await Ride.findOne({
-                assignedVehicle: vehicleId,
-                scheduledDate: ride.scheduledDate,
-                scheduledTime: ride.scheduledTime,
-                status: { $in: ['assigned', 'in_progress'] },
-                _id: { $ne: ride._id }
-            });
-
-            if (vehicleConflict) {
-                return res.status(400).json({
-                    success: false,
-                    message: `New vehicle is already assigned to another ride at this time`
-                });
-            }
-        }
-
-        // Release old driver (if different)
-        if (oldDriver && driverId !== oldDriver._id.toString()) {
-            const oldDriverDoc = await User.findById(oldDriver._id);
-            if (oldDriverDoc) {
-                // Check if old driver has other active rides
-                const otherRides = await Ride.countDocuments({
-                    assignedDriver: oldDriver._id,
-                    status: { $in: ['assigned', 'in_progress'] },
-                    _id: { $ne: ride._id }
-                });
-
-                if (otherRides === 0) {
-                    oldDriverDoc.status = 'available';
-                    oldDriverDoc.currentRide = null;
-                    oldDriverDoc.assignedVehicle = null;
+            const updated = await Ride.findOneAndUpdate(
+                { _id: ride._id, status: 'assigned' },
+                {
+                    $set: {
+                        previousDriver: oldDriver?._id || null,
+                        previousVehicle: oldVehicle?._id || null,
+                        assignedDriver: lockedDriver._id,
+                        assignedVehicle: lockedVehicle._id,
+                        assignedBy: req.user._id,
+                        scheduledStart: start,
+                        scheduledEnd: end
+                    }
                 }
-                await oldDriverDoc.save();
-            }
-        }
+            );
+            if (!updated) throw new BookingError('This ride was just changed by someone else. Please refresh.', 409);
 
-        // Release old vehicle (if different)
-        if (oldVehicle && vehicleId !== oldVehicle._id.toString()) {
-            const oldVehicleDoc = await Vehicle.findById(oldVehicle._id);
-            if (oldVehicleDoc) {
-                // Check if old vehicle has other active rides
-                const otherRides = await Ride.countDocuments({
-                    assignedVehicle: oldVehicle._id,
-                    status: { $in: ['assigned', 'in_progress'] },
-                    _id: { $ne: ride._id }
-                });
+            return { vehicle: lockedVehicle, driver: lockedDriver };
+        });
 
-                if (otherRides === 0) {
-                    oldVehicleDoc.status = 'available';
-                    oldVehicleDoc.currentDriver = null;
-                    oldVehicleDoc.currentRide = null;
-                }
-                await oldVehicleDoc.save();
-            }
-        }
-
-        // Store previous assignment info
-        ride.previousDriver = oldDriver._id;
-        ride.previousVehicle = oldVehicle._id;
-
-        // Update ride with new assignment
-        ride.assignedDriver = driverId;
-        ride.assignedVehicle = vehicleId;
-        await ride.save();
-
-        // Update new driver status
-        newDriver.status = 'busy';
-        newDriver.currentRide = ride._id;
-        newDriver.assignedVehicle = vehicleId;
-        await newDriver.save();
-
-        // Update new vehicle status
-        newVehicle.status = 'busy';
-        newVehicle.currentDriver = driverId;
-        newVehicle.currentRide = ride._id;
-        await newVehicle.save();
-
-        // Populate for response
-        await ride.populate('requester', 'name email phone');
-        await ride.populate('assignedDriver', 'name email phone');
-        await ride.populate('assignedVehicle', 'vehicleNumber type');
-
-        // Send notifications (to requester, new driver, and old driver)
-        await notifyRideReassigned(ride, newDriver, newVehicle, oldDriver);
+        const populated = await populateRide(Ride.findById(ride._id));
+        const driverChanged = oldDriver && oldDriver._id.toString() !== driver._id.toString();
+        await notifyRideReassigned(populated, driver, vehicle, driverChanged ? oldDriver : null);
 
         res.status(200).json({
             success: true,
             message: 'Ride reassigned successfully. All parties have been notified.',
-            ride
+            ride: populated
         });
     } catch (error) {
-        console.error('Reassign error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return handleBookingError(res, error, 'Reassign error');
     }
 };
 
-// @desc    Start ride (Driver action)
-// @route   PUT /api/rides/:id/start
-// @access  Private (Driver only)
-const startRide = async (req, res) => {
-    try {
-        const { startMileage } = req.body;
-
-        if (!startMileage && startMileage !== 0) {
-            return res.status(400).json({
-                success: false,
-                message: 'Start mileage is required'
-            });
-        }
-
-        const ride = await Ride.findById(req.params.id);
-
-        if (!ride) {
-            return res.status(404).json({
-                success: false,
-                message: 'Ride not found'
-            });
-        }
-
-        // Check if driver is assigned to this ride
-        if (ride.assignedDriver.toString() !== req.user._id.toString()) {
-            return res.status(403).json({
-                success: false,
-                message: 'You are not assigned to this ride'
-            });
-        }
-
-        if (ride.status !== 'assigned') {
-            return res.status(400).json({
-                success: false,
-                message: 'Ride cannot be started at this stage'
-            });
-        }
-
-        ride.status = 'in_progress';
-        ride.startMileage = parseFloat(startMileage);
-        ride.startTime = new Date();
-        await ride.save();
-
-        // Populate for response
-        await ride.populate('requester', 'name email phone');
-        await ride.populate('assignedVehicle', 'vehicleNumber type');
-
-        res.status(200).json({
-            success: true,
-            message: 'Ride started successfully',
-            ride
-        });
-    } catch (error) {
-        console.error('Start ride error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
-    }
-};
-
-// @desc    Complete ride (Driver action)
+// @desc    Mark a ride completed. The ride's distance is added to the vehicle's
+//          mileage (no odometer entry needed).
 // @route   PUT /api/rides/:id/complete
-// @access  Private (Driver only)
+// @access  Private (Admin, PM)
 const completeRide = async (req, res) => {
     try {
-        const { endMileage } = req.body;
-
-        if (!endMileage && endMileage !== 0) {
-            return res.status(400).json({
-                success: false,
-                message: 'End mileage is required'
-            });
-        }
-
-        const ride = await Ride.findById(req.params.id);
+        // Atomic status change so a double click can't add the mileage twice
+        const ride = await Ride.findOneAndUpdate(
+            { _id: req.params.id, status: { $in: ['assigned', 'in_progress'] } },
+            { $set: { status: 'completed', endTime: new Date(), completedBy: req.user._id } },
+            { returnDocument: 'after' }
+        );
 
         if (!ride) {
-            return res.status(404).json({
-                success: false,
-                message: 'Ride not found'
-            });
+            const exists = await Ride.findById(req.params.id).select('status');
+            if (!exists) return fail(res, 404, 'Ride not found');
+            return fail(res, 400, exists.status === 'completed'
+                ? 'This ride is already completed'
+                : 'Only assigned rides can be marked as completed');
         }
 
-        // Check if driver is assigned to this ride
-        if (ride.assignedDriver.toString() !== req.user._id.toString()) {
-            return res.status(403).json({
-                success: false,
-                message: 'You are not assigned to this ride'
-            });
-        }
-
-        if (ride.status !== 'in_progress') {
-            return res.status(400).json({
-                success: false,
-                message: 'Ride must be in progress to complete'
-            });
-        }
-
-        // Validate end mileage is greater than start mileage
-        if (parseFloat(endMileage) < ride.startMileage) {
-            return res.status(400).json({
-                success: false,
-                message: 'End mileage cannot be less than start mileage'
-            });
-        }
-
-        // Calculate actual distance
-        const actualDistance = parseFloat(endMileage) - ride.startMileage;
-
-        ride.status = 'completed';
-        ride.endMileage = parseFloat(endMileage);
-        ride.actualDistance = actualDistance;
-        ride.endTime = new Date();
+        const distance = Math.round((Number(ride.calculatedDistance) || 0) * 10) / 10;
+        ride.actualDistance = distance;
+        if (!ride.startTime) ride.startTime = ride.scheduledStart || null;
         await ride.save();
 
-        // Update vehicle mileage
-        const vehicle = await Vehicle.findById(ride.assignedVehicle);
-        if (vehicle) {
-            await vehicle.addMileage(actualDistance);
-            
-            // Check if vehicle has other active rides
-            const otherRides = await Ride.countDocuments({
-                assignedVehicle: vehicle._id,
-                status: { $in: ['assigned', 'in_progress'] },
-                _id: { $ne: ride._id }
-            });
+        await Promise.all([
+            ride.assignedVehicle && Vehicle.updateOne(
+                { _id: ride.assignedVehicle },
+                { $inc: { totalMileage: distance, monthlyMileage: distance, totalRides: 1 }, $set: { updatedAt: new Date() } }
+            ),
+            ride.assignedDriver && Driver.updateOne(
+                { _id: ride.assignedDriver },
+                { $inc: { totalRides: 1, totalDistance: distance } }
+            ),
+            User.updateOne(
+                { _id: ride.requester },
+                { $inc: { totalRides: 1, totalDistance: distance } }
+            )
+        ]);
 
-            if (otherRides === 0) {
-                vehicle.status = 'available';
-                vehicle.currentDriver = null;
-                vehicle.currentRide = null;
-                await vehicle.save();
-            }
-        }
-
-        // Update driver status
-        const driver = await User.findById(ride.assignedDriver);
-        if (driver) {
-            driver.totalRides += 1;
-            driver.totalDistance += actualDistance;
-
-            // Check if driver has other active rides
-            const otherRides = await Ride.countDocuments({
-                assignedDriver: driver._id,
-                status: { $in: ['assigned', 'in_progress'] },
-                _id: { $ne: ride._id }
-            });
-
-            if (otherRides === 0) {
-                driver.status = 'available';
-                driver.currentRide = null;
-                driver.assignedVehicle = null;
-            }
-            await driver.save();
-        }
-
-        // Update requester stats
-        const requester = await User.findById(ride.requester);
-        if (requester) {
-            requester.totalRides += 1;
-            requester.totalDistance += actualDistance;
-            await requester.save();
-        }
-
-        // Populate for response
-        await ride.populate('requester', 'name email phone');
-        await ride.populate('assignedDriver', 'name email phone');
-        await ride.populate('assignedVehicle', 'vehicleNumber type');
-
-        // Send completion notification
-        await notifyRideCompleted(ride);
+        const populated = await populateRide(Ride.findById(ride._id));
+        await notifyRideCompleted(populated);
 
         res.status(200).json({
             success: true,
-            message: 'Ride completed successfully',
-            ride,
-            actualDistance
+            message: 'Ride marked as completed',
+            ride: populated,
+            actualDistance: distance
         });
     } catch (error) {
-        console.error('Complete ride error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return serverError(res, 'Complete ride error', error);
     }
 };
 
-// @desc    Cancel ride (User action - before approval only)
+// @desc    Cancel ride (before approval)
 // @route   PUT /api/rides/:id/cancel
-// @access  Private
+// @access  Private (owner, Admin, PM)
 const cancelRide = async (req, res) => {
     try {
         const ride = await Ride.findById(req.params.id);
+        if (!ride) return fail(res, 404, 'Ride not found');
 
-        if (!ride) {
-            return res.status(404).json({
-                success: false,
-                message: 'Ride not found'
-            });
+        if (ride.requester.toString() !== req.user._id.toString() && !isStaff(req.user)) {
+            return fail(res, 403, 'Not authorized to cancel this ride');
         }
 
-        // Check if user owns this ride or is admin
-        if (ride.requester.toString() !== req.user._id.toString() && req.user.role !== 'admin') {
-            return res.status(403).json({
-                success: false,
-                message: 'Not authorized to cancel this ride'
-            });
-        }
-
-        // Can only cancel before approval
         const cancellableStatuses = ['pending', 'awaiting_pm', 'awaiting_admin'];
         if (!cancellableStatuses.includes(ride.status)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Ride can only be cancelled before it is approved'
-            });
+            return fail(res, 400, 'Ride can only be cancelled before it is approved');
         }
 
         ride.status = 'cancelled';
         await ride.save();
 
-        res.status(200).json({
-            success: true,
-            message: 'Ride cancelled successfully',
-            ride
-        });
+        res.status(200).json({ success: true, message: 'Ride cancelled successfully', ride });
     } catch (error) {
-        console.error('Cancel ride error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return serverError(res, 'Cancel ride error', error);
     }
 };
 
-// @desc    Delete pending ride request (permanently removes from database)
+// @desc    Delete a pending / cancelled / rejected ride
 // @route   DELETE /api/rides/:id
-// @access  Private
+// @access  Private (owner, Admin, PM)
 const deleteRide = async (req, res) => {
     try {
         const ride = await Ride.findById(req.params.id);
+        if (!ride) return fail(res, 404, 'Ride not found');
 
-        if (!ride) {
-            return res.status(404).json({
-                success: false,
-                message: 'Ride not found'
-            });
+        if (ride.requester.toString() !== req.user._id.toString() && !isStaff(req.user)) {
+            return fail(res, 403, 'Not authorized to delete this ride');
         }
 
-        // Check if user owns this ride or is admin
-        if (ride.requester.toString() !== req.user._id.toString() && req.user.role !== 'admin') {
-            return res.status(403).json({
-                success: false,
-                message: 'Not authorized to delete this ride'
-            });
-        }
-
-        // Can only delete rides that are in pending/awaiting states
         const deletableStatuses = ['pending', 'awaiting_pm', 'awaiting_admin', 'cancelled', 'rejected'];
         if (!deletableStatuses.includes(ride.status)) {
-            return res.status(400).json({
-                success: false,
-                message: 'Only pending, cancelled, or rejected rides can be deleted'
-            });
+            return fail(res, 400, 'Only pending, cancelled, or rejected rides can be deleted');
         }
 
-        // Permanently delete the ride from the database
         await Ride.findByIdAndDelete(req.params.id);
-
-        res.status(200).json({
-            success: true,
-            message: 'Ride request deleted successfully'
-        });
+        res.status(200).json({ success: true, message: 'Ride request deleted successfully' });
     } catch (error) {
-        console.error('Delete ride error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return serverError(res, 'Delete ride error', error);
     }
 };
 
-// @desc    Get user's ride statistics
+// @desc    Requestor's own ride statistics
 // @route   GET /api/rides/my-stats
 // @access  Private
 const getMyRideStats = async (req, res) => {
     try {
         const userId = req.user._id;
 
-        const totalRides = await Ride.countDocuments({ requester: userId });
-        const completedRides = await Ride.countDocuments({ 
-            requester: userId, 
-            status: 'completed' 
-        });
-        const pendingRides = await Ride.countDocuments({ 
-            requester: userId, 
-            status: { $in: ['pending', 'awaiting_pm', 'awaiting_admin', 'approved', 'assigned'] }
-        });
-
-        // Calculate total distance
-        const distanceResult = await Ride.aggregate([
-            { $match: { requester: userId, status: 'completed' } },
-            { $group: { _id: null, totalDistance: { $sum: '$actualDistance' } } }
+        const [totalRides, completedRides, pendingRides, distanceResult] = await Promise.all([
+            Ride.countDocuments({ requester: userId }),
+            Ride.countDocuments({ requester: userId, status: 'completed' }),
+            Ride.countDocuments({
+                requester: userId,
+                status: { $in: ['pending', 'awaiting_pm', 'awaiting_admin', 'approved', 'assigned'] }
+            }),
+            Ride.aggregate([
+                { $match: { requester: userId, status: 'completed' } },
+                { $group: { _id: null, totalDistance: { $sum: { $ifNull: ['$actualDistance', '$calculatedDistance'] } } } }
+            ])
         ]);
 
         const totalDistance = distanceResult.length > 0 ? distanceResult[0].totalDistance : 0;
@@ -1311,183 +783,68 @@ const getMyRideStats = async (req, res) => {
             }
         });
     } catch (error) {
-        console.error('Get stats error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return serverError(res, 'Get stats error', error);
     }
 };
 
-// @desc    Get driver's assigned rides
-// @route   GET /api/rides/driver/assigned
-// @access  Private (Driver only)
-const getDriverAssignedRides = async (req, res) => {
+/** Resolve the slot to check from ?rideId=, ?start&end, or legacy ?date&time */
+const resolveSlotFromQuery = async (q) => {
+    const rideId = q.rideId || q.excludeRideId;
+    if (rideId && mongoose.isValidObjectId(rideId)) {
+        const ride = await Ride.findById(rideId).select('scheduledDate scheduledTime scheduledEndTime scheduledStart scheduledEnd');
+        if (ride && !q.start) {
+            const slot = rideSlot(ride);
+            return { ...slot, excludeRideId: ride._id };
+        }
+    }
+    if (q.start && q.end) {
+        const start = new Date(q.start);
+        const end = new Date(q.end);
+        if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+            throw new BookingError('start and end must be valid ISO date-times', 400);
+        }
+        if (end <= start) throw new BookingError('End time must be after the start time', 400);
+        return { start, end, excludeRideId: rideId };
+    }
+    if (q.date && q.time) {
+        const slot = rideSlot({ scheduledDate: q.date, scheduledTime: q.time, scheduledEndTime: q.endTime });
+        if (!slot.start) throw new BookingError('Invalid date or time', 400);
+        return { ...slot, excludeRideId: rideId };
+    }
+    throw new BookingError('Provide rideId, or start and end', 400);
+};
+
+// @desc    Vehicles and drivers flagged available / busy for a slot
+// @route   GET /api/rides/availability?start=ISO&end=ISO[&excludeRideId=]  or  ?rideId=
+// @access  Private (Admin, PM)
+const getSlotAvailability = async (req, res) => {
     try {
-        const rides = await Ride.find({
-            assignedDriver: req.user._id,
-            status: { $in: ['assigned', 'in_progress'] }
-        })
-            .populate('requester', 'name email phone')
-            .populate('assignedVehicle', 'vehicleNumber type')
-            .sort({ scheduledDate: 1, scheduledTime: 1 });
-
-        res.status(200).json({
-            success: true,
-            count: rides.length,
-            rides
-        });
+        const slot = await resolveSlotFromQuery(req.query);
+        const availability = await getAvailability(slot);
+        res.status(200).json({ success: true, ...availability });
     } catch (error) {
-        console.error('Get driver rides error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return handleBookingError(res, error, 'Availability error');
     }
 };
 
-// @desc    Get driver's daily rides
-// @route   GET /api/rides/driver/daily
-// @access  Private (Driver only)
-const getDriverDailyRides = async (req, res) => {
-    try {
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
-        const tomorrow = new Date(today);
-        tomorrow.setDate(tomorrow.getDate() + 1);
-
-        const rides = await Ride.find({
-            assignedDriver: req.user._id,
-            scheduledDate: { $gte: today, $lt: tomorrow }
-        })
-            .populate('requester', 'name email phone')
-            .populate('assignedVehicle', 'vehicleNumber type')
-            .sort({ scheduledTime: 1 });
-
-        // Get stats
-        const activeRides = rides.filter(r => ['assigned', 'in_progress'].includes(r.status)).length;
-        const completedRides = rides.filter(r => r.status === 'completed').length;
-
-        res.status(200).json({
-            success: true,
-            count: rides.length,
-            stats: {
-                active: activeRides,
-                completed: completedRides
-            },
-            rides
-        });
-    } catch (error) {
-        console.error('Get daily rides error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
-    }
-};
-
-// @desc    Get available drivers for a specific date/time
-// @route   GET /api/rides/available-drivers
-// @access  Private (Admin only)
+// Backwards-compatible wrappers used by the old assignment form
 const getAvailableDrivers = async (req, res) => {
     try {
-        const { date, time, excludeRideId } = req.query;
-
-        if (!date || !time) {
-            return res.status(400).json({
-                success: false,
-                message: 'Date and time are required'
-            });
-        }
-
-        // Get all drivers
-        const allDrivers = await User.find({ role: 'driver' }).select('name email phone status');
-
-        // Find busy drivers at that time
-        const busyDriverQuery = {
-            scheduledDate: new Date(date),
-            scheduledTime: time,
-            status: { $in: ['assigned', 'in_progress'] }
-        };
-
-        if (excludeRideId) {
-            busyDriverQuery._id = { $ne: excludeRideId };
-        }
-
-        const busyRides = await Ride.find(busyDriverQuery).select('assignedDriver');
-        const busyDriverIds = busyRides.map(r => r.assignedDriver?.toString()).filter(Boolean);
-
-        // Filter available drivers
-        const availableDrivers = allDrivers.map(driver => ({
-            ...driver.toObject(),
-            isAvailable: !busyDriverIds.includes(driver._id.toString())
-        }));
-
-        res.status(200).json({
-            success: true,
-            drivers: availableDrivers
-        });
+        const slot = await resolveSlotFromQuery(req.query);
+        const { drivers } = await getAvailability(slot);
+        res.status(200).json({ success: true, drivers });
     } catch (error) {
-        console.error('Get available drivers error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return handleBookingError(res, error, 'Get available drivers error');
     }
 };
 
-// @desc    Get available vehicles for a specific date/time
-// @route   GET /api/rides/available-vehicles
-// @access  Private (Admin only)
 const getAvailableVehicles = async (req, res) => {
     try {
-        const { date, time, excludeRideId } = req.query;
-
-        if (!date || !time) {
-            return res.status(400).json({
-                success: false,
-                message: 'Date and time are required'
-            });
-        }
-
-        // Get all active vehicles
-        const allVehicles = await Vehicle.find({ isActive: true }).select('vehicleNumber type status');
-
-        // Find busy vehicles at that time
-        const busyVehicleQuery = {
-            scheduledDate: new Date(date),
-            scheduledTime: time,
-            status: { $in: ['assigned', 'in_progress'] }
-        };
-
-        if (excludeRideId) {
-            busyVehicleQuery._id = { $ne: excludeRideId };
-        }
-
-        const busyRides = await Ride.find(busyVehicleQuery).select('assignedVehicle');
-        const busyVehicleIds = busyRides.map(r => r.assignedVehicle?.toString()).filter(Boolean);
-
-        // Filter available vehicles
-        const availableVehicles = allVehicles.map(vehicle => ({
-            ...vehicle.toObject(),
-            isAvailable: !busyVehicleIds.includes(vehicle._id.toString()) && vehicle.status !== 'maintenance'
-        }));
-
-        res.status(200).json({
-            success: true,
-            vehicles: availableVehicles
-        });
+        const slot = await resolveSlotFromQuery(req.query);
+        const { vehicles } = await getAvailability(slot);
+        res.status(200).json({ success: true, vehicles });
     } catch (error) {
-        console.error('Get available vehicles error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error',
-            error: error.message
-        });
+        return handleBookingError(res, error, 'Get available vehicles error');
     }
 };
 
@@ -1504,13 +861,11 @@ module.exports = {
     adminRejectRide,
     assignDriverAndVehicle,
     reassignDriverAndVehicle,
-    startRide,
     completeRide,
     cancelRide,
     deleteRide,
     getMyRideStats,
-    getDriverAssignedRides,
-    getDriverDailyRides,
+    getSlotAvailability,
     getAvailableDrivers,
     getAvailableVehicles
 };
