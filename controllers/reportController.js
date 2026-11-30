@@ -1,6 +1,11 @@
 const Ride = require('../models/Ride');
-const User = require('../models/User');
 const Vehicle = require('../models/Vehicle');
+const Driver = require('../models/Driver');
+const config = require('../config/config');
+
+const BLOCKING = config.BLOCKING_RIDE_STATUSES;
+const dashboardCutoff = () => new Date(Date.now() - config.DASHBOARD_VISIBLE_DAYS * 24 * 60 * 60 * 1000);
+const rideDistance = { $ifNull: ['$actualDistance', '$calculatedDistance'] };
 const { getMonthRange, getDayRange } = require('../utils/helpers');
 
 // @desc    Get dashboard statistics
@@ -15,15 +20,22 @@ const getDashboardStats = async (req, res) => {
 
         // Ride counts
         const pendingApprovals = await Ride.countDocuments({
-            status: { $in: ['awaiting_admin', 'awaiting_pm'] }
+            status: { $in: ['awaiting_admin', 'awaiting_pm'] },
+            createdAt: { $gte: dashboardCutoff() }
         });
 
+        const now = new Date();
+        // "Live" = assigned rides whose booked slot is happening right now
         const liveRides = await Ride.countDocuments({
-            status: 'in_progress'
+            status: { $in: BLOCKING },
+            scheduledStart: { $lte: now },
+            scheduledEnd: { $gt: now }
         });
 
+        // "Active" = assigned rides that haven't finished yet
         const activeRides = await Ride.countDocuments({
-            status: { $in: ['assigned', 'in_progress'] }
+            status: { $in: BLOCKING },
+            scheduledEnd: { $gt: now }
         });
 
         const completedToday = await Ride.countDocuments({
@@ -32,13 +44,23 @@ const getDashboardStats = async (req, res) => {
         });
 
         // Driver stats
-        const totalDrivers = await User.countDocuments({ role: 'driver' });
-        const availableDrivers = await User.countDocuments({ role: 'driver', status: 'available' });
+        const totalDrivers = await Driver.countDocuments({ isActive: true });
+        const busyDriverIds = await Ride.distinct('assignedDriver', {
+            status: { $in: BLOCKING },
+            scheduledStart: { $lte: now },
+            scheduledEnd: { $gt: now }
+        });
+        const availableDrivers = Math.max(totalDrivers - busyDriverIds.filter(Boolean).length, 0);
 
         // Vehicle stats
         const totalVehicles = await Vehicle.countDocuments({ isActive: true });
-        const availableVehicles = await Vehicle.countDocuments({ isActive: true, status: 'available' });
         const activeVehiclesCount = await Vehicle.countDocuments({ isActive: true, status: { $ne: 'maintenance' } });
+        const busyVehicleIds = await Ride.distinct('assignedVehicle', {
+            status: { $in: BLOCKING },
+            scheduledStart: { $lte: now },
+            scheduledEnd: { $gt: now }
+        });
+        const availableVehicles = Math.max(activeVehiclesCount - busyVehicleIds.filter(Boolean).length, 0);
 
         // Monthly mileage
         const mileageResult = await Vehicle.aggregate([
@@ -50,7 +72,13 @@ const getDashboardStats = async (req, res) => {
         // PM specific stats
         let pmStats = {};
         if (role === 'project_manager') {
-            const awaitingPM = await Ride.countDocuments({ status: 'awaiting_pm' });
+            const awaitingPM = await Ride.countDocuments({
+                status: 'awaiting_admin',
+                requiresPMApproval: true,
+                isPMApproved: false,
+                isAdminApproved: false,
+                createdAt: { $gte: dashboardCutoff() }
+            });
             const approvedToday = await Ride.countDocuments({
                 'approvedBy.pm.approvedAt': { $gte: dayStart, $lte: dayEnd }
             });
@@ -205,12 +233,12 @@ const getDriverPerformanceReport = async (req, res) => {
         const startDate = new Date(targetYear, targetMonth, 1);
         const endDate = new Date(targetYear, targetMonth + 1, 0, 23, 59, 59);
 
-        let driverQuery = { role: 'driver' };
+        let driverQuery = { isActive: true };
         if (driverId) {
-            driverQuery._id = driverId;
+            driverQuery = { _id: driverId };
         }
 
-        const drivers = await User.find(driverQuery).select('name email phone status totalRides totalDistance');
+        const drivers = await Driver.find(driverQuery).select('name email phone isActive totalRides totalDistance');
 
         const driverPerformance = await Promise.all(drivers.map(async (driver) => {
             // Get rides for the month
@@ -221,15 +249,16 @@ const getDriverPerformanceReport = async (req, res) => {
             });
 
             const completedRides = monthlyRides.length;
-            const totalDistance = monthlyRides.reduce((sum, r) => sum + (r.actualDistance || 0), 0);
+            const totalDistance = monthlyRides.reduce((sum, r) => sum + (r.actualDistance ?? r.calculatedDistance ?? 0), 0);
 
             // Calculate average ride distance
             const avgDistance = completedRides > 0 ? totalDistance / completedRides : 0;
 
-            // Get active rides
+            // Upcoming bookings
             const activeRides = await Ride.countDocuments({
                 assignedDriver: driver._id,
-                status: { $in: ['assigned', 'in_progress'] }
+                status: { $in: BLOCKING },
+                scheduledEnd: { $gt: new Date() }
             });
 
             return {
@@ -238,7 +267,7 @@ const getDriverPerformanceReport = async (req, res) => {
                     name: driver.name,
                     email: driver.email,
                     phone: driver.phone,
-                    status: driver.status
+                    status: driver.isActive ? 'active' : 'inactive'
                 },
                 monthly: {
                     completedRides,
@@ -246,8 +275,8 @@ const getDriverPerformanceReport = async (req, res) => {
                     avgDistance: Math.round(avgDistance * 10) / 10
                 },
                 overall: {
-                    totalRides: driver.totalRides,
-                    totalDistance: Math.round(driver.totalDistance * 10) / 10
+                    totalRides: driver.totalRides || 0,
+                    totalDistance: Math.round((driver.totalDistance || 0) * 10) / 10
                 },
                 activeRides
             };
@@ -308,12 +337,13 @@ const getVehicleUsageReport = async (req, res) => {
             });
 
             const completedRides = monthlyRides.length;
-            const monthlyDistance = monthlyRides.reduce((sum, r) => sum + (r.actualDistance || 0), 0);
+            const monthlyDistance = monthlyRides.reduce((sum, r) => sum + (r.actualDistance ?? r.calculatedDistance ?? 0), 0);
 
-            // Get active rides
+            // Upcoming bookings
             const activeRides = await Ride.countDocuments({
                 assignedVehicle: vehicle._id,
-                status: { $in: ['assigned', 'in_progress'] }
+                status: { $in: BLOCKING },
+                scheduledEnd: { $gt: new Date() }
             });
 
             return {
@@ -390,14 +420,13 @@ const getRideHistory = async (req, res) => {
             limit = 20 
         } = req.query;
 
-        let query = {};
+        // Dashboard history only shows the last DASHBOARD_VISIBLE_DAYS days.
+        // Older requests stay in the database (reports/exports still use them).
+        const cutoff = dashboardCutoff();
+        let query = { createdAt: { $gte: cutoff } };
 
-        // Date range
-        if (startDate || endDate) {
-            query.createdAt = {};
-            if (startDate) query.createdAt.$gte = new Date(startDate);
-            if (endDate) query.createdAt.$lte = new Date(endDate);
-        }
+        if (startDate && new Date(startDate) > cutoff) query.createdAt.$gte = new Date(startDate);
+        if (endDate) query.createdAt.$lte = new Date(endDate);
 
         // Filters
         if (status) query.status = status;
@@ -486,7 +515,7 @@ const exportReport = async (req, res) => {
                 break;
 
             case 'drivers':
-                const drivers = await User.find({ role: 'driver' });
+                const drivers = await Driver.find({});
                 const driverData = await Promise.all(drivers.map(async (d) => {
                     const monthlyRides = await Ride.countDocuments({
                         assignedDriver: d._id,
@@ -502,14 +531,14 @@ const exportReport = async (req, res) => {
                                 status: 'completed' 
                             } 
                         },
-                        { $group: { _id: null, total: { $sum: '$actualDistance' } } }
+                        { $group: { _id: null, total: { $sum: rideDistance } } }
                     ]);
 
                     return {
                         name: d.name,
                         email: d.email,
                         phone: d.phone,
-                        status: d.status,
+                        status: d.isActive ? 'active' : 'inactive',
                         monthlyRides,
                         monthlyDistance: distanceResult.length > 0 ? distanceResult[0].total : 0,
                         totalRides: d.totalRides,
@@ -543,7 +572,7 @@ const exportReport = async (req, res) => {
                                 status: 'completed' 
                             } 
                         },
-                        { $group: { _id: null, total: { $sum: '$actualDistance' } } }
+                        { $group: { _id: null, total: { $sum: rideDistance } } }
                     ]);
 
                     return {
@@ -594,15 +623,10 @@ const getMyRideHistory = async (req, res) => {
     try {
         const { page = 1, limit = 10, status } = req.query;
         const userId = req.user._id;
-        const userRole = req.user.role;
 
         let query = {};
 
-        if (userRole === 'driver') {
-            query.assignedDriver = userId;
-        } else {
-            query.requester = userId;
-        }
+        query.requester = userId;
 
         if (status) {
             query.status = status;

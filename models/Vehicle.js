@@ -21,7 +21,7 @@ const vehicleSchema = new mongoose.Schema({
     },
     currentDriver: {
         type: mongoose.Schema.Types.ObjectId,
-        ref: 'User',
+        ref: 'Driver',
         default: null
     },
     currentRide: {
@@ -49,6 +49,11 @@ const vehicleSchema = new mongoose.Schema({
         type: Boolean,
         default: true
     },
+    // Short-lived lock used while assigning (see services/bookingService.js)
+    bookingLock: {
+        token: { type: String, default: null },
+        expiresAt: { type: Date, default: null }
+    },
     createdAt: {
         type: Date,
         default: Date.now
@@ -56,6 +61,13 @@ const vehicleSchema = new mongoose.Schema({
     updatedAt: {
         type: Date,
         default: Date.now
+    }
+});
+
+vehicleSchema.set('toJSON', {
+    transform: (doc, ret) => {
+        delete ret.bookingLock;
+        return ret;
     }
 });
 

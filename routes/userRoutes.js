@@ -6,33 +6,30 @@ const {
     createUser,
     updateUser,
     deleteUser,
-    getDrivers,
-    getAvailableDrivers,
-    getDriverStats,
     resetUserPassword,
     getUserCounts
 } = require('../controllers/userController');
 const { protect } = require('../middleware/authMiddleware');
-const { authorize } = require('../middleware/roleMiddleware');
+const { requireRole } = require('../middleware/roleMiddleware');
+
+const staff = requireRole('admin'); // Administrator and Project Manager
 const { validateCreateUser, handleValidationErrors } = require('../utils/validators');
 
 // ✅ All routes require authentication
 router.use(protect);
 
 // ✅ UPDATED: Admin + PM have FULL access to all user operations
-router.get('/', authorize('admin', 'project_manager'), getUsers);
-router.get('/counts', authorize('admin', 'project_manager'), getUserCounts);
-router.get('/drivers', authorize('admin', 'project_manager'), getDrivers);
-router.get('/drivers/available', authorize('admin', 'project_manager'), getAvailableDrivers);
-router.get('/drivers/:id/stats', authorize('admin', 'project_manager'), getDriverStats);
+router.get('/', staff, getUsers);
+router.get('/counts', staff, getUserCounts);
+// Drivers moved to /api/drivers (they are a resource, not user accounts)
 
 // ✅ UPDATED: PM can now CREATE users
-router.post('/', authorize('admin', 'project_manager'), validateCreateUser, handleValidationErrors, createUser);
+router.post('/', staff, validateCreateUser, handleValidationErrors, createUser);
 
 // ✅ UPDATED: PM can now view/edit/delete individual users
-router.get('/:id', authorize('admin', 'project_manager'), getUser);
-router.put('/:id', authorize('admin', 'project_manager'), updateUser);
-router.delete('/:id', authorize('admin', 'project_manager'), deleteUser);
-router.put('/:id/reset-password', authorize('admin', 'project_manager'), resetUserPassword);
+router.get('/:id', staff, getUser);
+router.put('/:id', staff, updateUser);
+router.delete('/:id', staff, deleteUser);
+router.put('/:id/reset-password', staff, resetUserPassword);
 
 module.exports = router;

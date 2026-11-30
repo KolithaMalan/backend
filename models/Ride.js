@@ -15,8 +15,12 @@ const rideSchema = new mongoose.Schema({
     },
     distance: Number,
     calculatedDistance: Number,
-    scheduledDate: Date,
-    scheduledTime: String,
+    scheduledDate: Date,          // calendar day (kept for existing screens)
+    scheduledTime: String,        // start time "HH:mm" (Sri Lanka time)
+    scheduledEndTime: String,     // end time "HH:mm" (Sri Lanka time)
+    // Exact slot as instants. Used for overlap checks and availability.
+    scheduledStart: { type: Date, default: null },
+    scheduledEnd: { type: Date, default: null },
     
     // ✅ NEW: Required Vehicle Type
     requiredVehicleType: {
@@ -29,9 +33,9 @@ const rideSchema = new mongoose.Schema({
         type: String,
         default: 'pending'
     },
-    assignedDriver: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    assignedDriver: { type: mongoose.Schema.Types.ObjectId, ref: 'Driver', default: null },
     assignedVehicle: { type: mongoose.Schema.Types.ObjectId, ref: 'Vehicle', default: null },
-    previousDriver: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    previousDriver: { type: mongoose.Schema.Types.ObjectId, ref: 'Driver', default: null },
     previousVehicle: { type: mongoose.Schema.Types.ObjectId, ref: 'Vehicle', default: null },
     startMileage: { type: Number, default: null },
     endMileage: { type: Number, default: null },
@@ -49,8 +53,11 @@ const rideSchema = new mongoose.Schema({
             note: { type: String, default: null }
         }
     },
+    assignedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    completedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     rejectedBy: {
         user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+        role: { type: String, default: null },
         rejectedAt: { type: Date, default: null },
         reason: { type: String, default: null }
     },
@@ -59,6 +66,11 @@ const rideSchema = new mongoose.Schema({
     isAdminApproved: { type: Boolean, default: false },
     notes: { type: String, default: '' }
 }, { timestamps: true });
+
+// Overlap lookups: "is this vehicle/driver booked between start and end?"
+rideSchema.index({ assignedVehicle: 1, status: 1, scheduledStart: 1, scheduledEnd: 1 });
+rideSchema.index({ assignedDriver: 1, status: 1, scheduledStart: 1, scheduledEnd: 1 });
+rideSchema.index({ createdAt: -1 });
 
 // Generate rideId
 rideSchema.pre('save', function() {

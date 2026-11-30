@@ -9,27 +9,29 @@ const {
     getRideETA
 } = require('../controllers/trackingController');
 const { protect } = require('../middleware/authMiddleware');
-const { authorize } = require('../middleware/roleMiddleware');
+const { requireRole } = require('../middleware/roleMiddleware');
+
+const staff = requireRole('admin'); // Administrator and Project Manager
 
 // All routes require authentication
 router.use(protect);
 
 // Get tracking statistics
-router.get('/stats', authorize('admin', 'project_manager'), getTrackingStats);
+router.get('/stats', staff, getTrackingStats);
 
 // Get all vehicles with tracking data
-router.get('/vehicles', authorize('admin', 'project_manager'), getAllVehiclesTracking);
+router.get('/vehicles', staff, getAllVehiclesTracking);
 
 // Get active rides with tracking
-router.get('/active-rides', authorize('admin', 'project_manager'), getActiveRidesTracking);
+router.get('/active-rides', staff, getActiveRidesTracking);
 
 // Get raw tracking data (admin only - for debugging)
-router.get('/raw', authorize('admin'), getRawTrackingData);
+router.get('/raw', staff, getRawTrackingData);
 
 // Get single vehicle tracking
-router.get('/vehicles/:id', authorize('admin', 'project_manager'), getVehicleTracking);
+router.get('/vehicles/:id', staff, getVehicleTracking);
 
 // Get ETA for a specific ride
-router.get('/rides/:id/eta', authorize('admin', 'project_manager', 'driver'), getRideETA);
+router.get('/rides/:id/eta', staff, getRideETA);
 
 module.exports = router;

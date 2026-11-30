@@ -80,8 +80,38 @@ const validateRideRequest = [
         .isISO8601().withMessage('Invalid date format'),
     
     body('scheduledTime')
-        .notEmpty().withMessage('Scheduled time is required')
-        .matches(/^([01]?[0-9]|2[0-3]):[0-5][0-9]$/).withMessage('Invalid time format (HH:MM)')
+        .notEmpty().withMessage('Start time is required')
+        .matches(/^([01]?[0-9]|2[0-3]):[0-5][0-9]$/).withMessage('Invalid start time format (HH:MM)'),
+
+    // Optional so older app versions keep working; the server then books a 2-hour slot
+    body('scheduledEndTime')
+        .optional({ values: 'falsy' })
+        .matches(/^([01]?[0-9]|2[0-3]):[0-5][0-9]$/).withMessage('Invalid end time format (HH:MM)'),
+
+    body('scheduledEndDate')
+        .optional({ values: 'falsy' })
+        .isISO8601().withMessage('Invalid end date format')
+];
+
+// Validate driver (resource, not a login)
+const validateDriver = [
+    body('name')
+        .trim()
+        .notEmpty().withMessage('Driver name is required')
+        .isLength({ min: 2, max: 50 }).withMessage('Name must be 2-50 characters'),
+
+    body('phone')
+        .trim()
+        .notEmpty().withMessage('Phone number is required')
+        .matches(/^0\d{9}$/).withMessage('Please provide a valid Sri Lankan phone number (e.g., 0771234567)'),
+
+    body('email')
+        .optional({ values: 'falsy' })
+        .trim()
+        .isEmail().withMessage('Please provide a valid email'),
+
+    body('licenseNumber').optional({ values: 'falsy' }).trim().isLength({ max: 30 }),
+    body('notes').optional({ values: 'falsy' }).trim().isLength({ max: 500 })
 ];
 
 // Validate create user (by admin)
@@ -108,7 +138,7 @@ const validateCreateUser = [
     
     body('role')
         .notEmpty().withMessage('Role is required')
-        .isIn(['user', 'driver', 'admin']).withMessage('Invalid role')
+        .isIn(['user', 'admin']).withMessage('Invalid role. Allowed roles: user, admin')
 ];
 
 // Handle validation errors
@@ -132,5 +162,6 @@ module.exports = {
     validateLogin,
     validateRideRequest,
     validateCreateUser,
+    validateDriver,
     handleValidationErrors
 };

@@ -1,8 +1,20 @@
 const { sendSMS, smsTemplates } = require('./smsService');
 const Notification = require('../models/Notification');
 const User = require('../models/User');
+const Driver = require('../models/Driver');
 const config = require('../config/config');
-const { sendEmail, emailTemplates, isEmailConfigured } = require('./emailService');
+const emailService = require('./emailService');
+const { emailTemplates, isEmailConfigured } = emailService;
+
+// Notifications are best-effort: a Gmail failure (e.g. an expired refresh token)
+// must never reject. Previously a rejected background send became an unhandled
+// promise rejection and the old handler called process.exit(1), crashing the API.
+// It also skipped the SMS and in-app notification that came after the email.
+const sendEmail = (options) =>
+    emailService.sendEmail(options).catch((error) => {
+        console.error(`❌ Email to ${options?.to} failed (continuing): ${error.message}`);
+        return { success: false, error: error.message };
+    });
 
 // Get hardcoded users
 const getAdmin = async () => {
@@ -352,27 +364,22 @@ const notifyRideAssigned = async (ride, driver, vehicle) => {
             console.log(`✅ User notified of ride assignment for ride #${ride.rideId}`);
         }
 
-        const driverEmailTemplate = emailTemplates.rideAssignedToDriver(ride, requester, driver, vehicle);
-        await sendEmail({
-            to: driver.email,
-            subject: driverEmailTemplate.subject,
-            html: driverEmailTemplate.html
-        });
-        
-        await sendSMS({
-            to: driver.phone,
-            message: smsTemplates.rideAssignedToDriver(ride, requester, vehicle)
-        });
+        // Drivers don't log in any more: they get an SMS (and an email if one is on file)
+        if (driver.email) {
+            const driverEmailTemplate = emailTemplates.rideAssignedToDriver(ride, requester, driver, vehicle);
+            await sendEmail({
+                to: driver.email,
+                subject: driverEmailTemplate.subject,
+                html: driverEmailTemplate.html
+            });
+        }
 
-        await Notification.create({
-            recipient: driver._id,
-            type: 'ride_assigned',
-            title: 'New Ride Assignment',
-            message: `You have been assigned ride #${ride.rideId}`,
-            ride: ride._id,
-            emailSent: true,
-            smsSent: true
-        });
+        if (driver.phone) {
+            await sendSMS({
+                to: driver.phone,
+                message: smsTemplates.rideAssignedToDriver(ride, requester, vehicle)
+            });
+        }
 
         console.log(`✅ Driver notified of ride assignment for ride #${ride.rideId}`);
         console.log('✅ Ride assignment notifications sent');
@@ -402,32 +409,40 @@ const notifyRideReassigned = async (ride, newDriver, newVehicle, oldDriver) => {
             console.log(`✅ User notified of ride reassignment for ride #${ride.rideId}`);
         }
 
-        const newDriverEmailTemplate = emailTemplates.rideAssignedToDriver(ride, requester, newDriver, newVehicle);
-        await sendEmail({
-            to: newDriver.email,
-            subject: `New Ride Assignment #${ride.rideId} (Reassigned)`,
-            html: newDriverEmailTemplate.html
-        });
-        
-        await sendSMS({
-            to: newDriver.phone,
-            message: smsTemplates.rideReassignedNewDriver(ride, requester, newVehicle)
-        });
+        if (newDriver.email) {
+            const newDriverEmailTemplate = emailTemplates.rideAssignedToDriver(ride, requester, newDriver, newVehicle);
+            await sendEmail({
+                to: newDriver.email,
+                subject: `New Ride Assignment #${ride.rideId} (Reassigned)`,
+                html: newDriverEmailTemplate.html
+            });
+        }
+
+        if (newDriver.phone) {
+            await sendSMS({
+                to: newDriver.phone,
+                message: smsTemplates.rideReassignedNewDriver(ride, requester, newVehicle)
+            });
+        }
 
         console.log(`✅ New driver notified of ride reassignment for ride #${ride.rideId}`);
 
         if (oldDriver) {
-            const oldDriverEmailTemplate = emailTemplates.rideReassigned(ride, requester, newDriver, newVehicle, true);
-            await sendEmail({
-                to: oldDriver.email,
-                subject: oldDriverEmailTemplate.subject,
-                html: oldDriverEmailTemplate.html
-            });
-            
-            await sendSMS({
-                to: oldDriver.phone,
-                message: smsTemplates.rideReassignedOldDriver(ride)
-            });
+            if (oldDriver.email) {
+                const oldDriverEmailTemplate = emailTemplates.rideReassigned(ride, requester, newDriver, newVehicle, true);
+                await sendEmail({
+                    to: oldDriver.email,
+                    subject: oldDriverEmailTemplate.subject,
+                    html: oldDriverEmailTemplate.html
+                });
+            }
+
+            if (oldDriver.phone) {
+                await sendSMS({
+                    to: oldDriver.phone,
+                    message: smsTemplates.rideReassignedOldDriver(ride)
+                });
+            }
 
             console.log(`✅ Old driver notified of ride reassignment for ride #${ride.rideId}`);
         }
@@ -517,10 +532,10 @@ const notifyRideRejected = async (ride, rejectedByUser, reason = '') => {
 // ✅ 7. Notify when ride is completed
 const notifyRideCompleted = async (ride) => {
     try {
-        const requester = await User.findById(ride.requester);
-        const driver = await User.findById(ride.assignedDriver);
+        const requester = await User.findById(ride.requester?._id || ride.requester);
+        const driver = await Driver.findById(ride.assignedDriver?._id || ride.assignedDriver);
         const Vehicle = require('../models/Vehicle');
-        const vehicle = await Vehicle.findById(ride.assignedVehicle);
+        const vehicle = await Vehicle.findById(ride.assignedVehicle?._id || ride.assignedVehicle);
 
         if (requester) {
             const emailTemplate = emailTemplates.rideCompleted(ride, requester, driver, vehicle);
@@ -562,5 +577,6 @@ module.exports = {
     notifyRideAssigned,
     notifyRideReassigned,
     notifyRideRejected,
-    notifyRideCompleted
+    notifyRideCompleted,
+    safeSendEmail: sendEmail
 };

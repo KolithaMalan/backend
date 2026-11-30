@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const { ROLE_LEVELS } = require('../config/config');
 
 // Protect routes - verify JWT token
 const protect = async (req, res, next) => {
@@ -33,6 +34,14 @@ const protect = async (req, res, next) => {
                 return res.status(401).json({
                     success: false,
                     message: 'Not authorized - User not found'
+                });
+            }
+
+            // Driver logins were removed; any leftover non-supported role is rejected
+            if (!ROLE_LEVELS[user.role]) {
+                return res.status(401).json({
+                    success: false,
+                    message: 'This account type can no longer sign in'
                 });
             }
 
